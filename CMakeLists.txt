@@ -70,9 +70,9 @@ endif()
 # into build/_deps/libusb-<ver>/ and pick the VS subdir that matches the
 # toolset. Requires CMake 3.18+ (file(ARCHIVE_EXTRACT)).
 #
-# MinGW: locate libusb from the MinGW64 toolchain itself — headers, import
+# MinGW: locate libusb from the MinGW-w64 toolchain itself — headers, import
 # library, and runtime DLL all live next to the compiler (MSYS2 provides
-# mingw-w64-x86_64-libusb at mingw64/{include,lib,bin}).
+# mingw-w64-ucrt-x86_64-libusb at ucrt64/{include,lib,bin}).
 if(WIN32)
     set(LIBUSB_VERSION "1.0.29" CACHE STRING "libusb version to download for MSVC")
     set(LIBUSB_SHA256 "964a38152ca9a104cd00ec8d2f0617b89cd814f9b635e29763c68563d951521d"
@@ -166,9 +166,9 @@ if(WIN32)
 
         if(NOT LIBUSB_INCLUDE_DIR OR NOT LIBUSB_LIBRARY OR NOT LIBUSB_DLL)
             message(FATAL_ERROR
-                "libusb-1.0 not found in the MinGW64 toolchain "
+                "libusb-1.0 not found in the MinGW-w64 toolchain "
                 "(searched under ${_MINGW_ROOT}).\n"
-                "Install the MSYS2 package: pacman -S mingw-w64-x86_64-libusb")
+                "In the UCRT64 shell of MSYS2: pacman -S mingw-w64-ucrt-x86_64-libusb")
         endif()
     else()
         message(FATAL_ERROR "Unsupported Windows toolchain (need MSVC or MinGW)")

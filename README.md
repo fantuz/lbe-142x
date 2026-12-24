@@ -237,7 +237,9 @@ cmake -B build -A x64
 cmake --build build --config Release
 ```
 
-**Windows, MinGW64** (MSYS2, with `mingw-w64-x86_64-libusb`):
+**Windows, MinGW-w64** (UCRT64 shell of MSYS2, with
+`mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,libusb}`; MSYS2 no longer has libusb for its
+MINGW64 shell):
 
 ```
 cmake -B build -G Ninja
