@@ -81,13 +81,17 @@ static void parse_date(const char *raw, uint16_t *y, uint8_t *mo, uint8_t *d) {
 	buf[0] = raw[4]; buf[1] = raw[5]; *y  = (uint16_t)(2000 + atoi(buf));
 }
 
-static int handle_gga(char **f, int nf, struct gnss_pvt *pvt) {
+static int handle_gga(const struct nmea_state *s, char **f, int nf,
+                      struct gnss_pvt *pvt) {
 	if (nf < 10) return 0;
 	parse_utc(f[1], &pvt->hour, &pvt->min, &pvt->sec);
 	pvt->lat_1e7 = parse_lat_lon(f[2], f[3]);
 	pvt->lon_1e7 = parse_lat_lon(f[4], f[5]);
-	int quality = atoi(f[6]);
-	pvt->fix_type = (uint8_t)(quality > 0 ? 3 : 0);
+	/* GGA only tells fix or no fix; 2D / 3D comes from GSA. */
+	int fix = atoi(f[6]) > 0;
+	if (!fix)                      pvt->fix_type = 0;
+	else if (!s->gsa_seen || pvt->fix_type < 2) pvt->fix_type = 3;
+	pvt->has_pos  = fix && f[2][0] && f[4][0];
 	pvt->num_sv   = (uint8_t)atoi(f[7]);
 	pvt->hmsl_mm  = (int32_t)(atof(f[9]) * 1000.0);
 	pvt->valid    = 1;
@@ -96,8 +100,13 @@ static int handle_gga(char **f, int nf, struct gnss_pvt *pvt) {
 
 static int handle_rmc(char **f, int nf, struct gnss_pvt *pvt) {
 	if (nf < 10) return 0;
-	if (f[2][0] == 'V') return 0;  /* void/invalid fix */
 	parse_utc(f[1], &pvt->hour, &pvt->min, &pvt->sec);
+	if (f[2][0] == 'V') {  /* void/invalid fix: do not keep showing the old one */
+		parse_date(f[9], &pvt->year, &pvt->month, &pvt->day);
+		pvt->has_pos  = 0;
+		pvt->fix_type = 0;
+		return NMEA_GOT_PVT;
+	}
 	pvt->lat_1e7 = parse_lat_lon(f[3], f[4]);
 	pvt->lon_1e7 = parse_lat_lon(f[5], f[6]);
 	parse_date(f[9], &pvt->year, &pvt->month, &pvt->day);
@@ -117,32 +126,63 @@ static void purge_gnss(struct nmea_state *s, uint8_t gnss_id) {
 	s->work_count = w;
 }
 
-static int handle_gsa(char **f, int nf, struct gnss_svinfo *sv) {
-	/* $xxGSA,A,3,<PRN1>,<PRN2>,...,<PRN12>,<PDOP>,<HDOP>,<VDOP>*CS
-	 * Fields 3..14 are the PRNs currently used in the fix. */
-	if (nf < 15) return 0;
-	/* Build a set of used PRNs, then mark matching SVs. Note GSA uses
-	 * NMEA PRN numbers, not native GNSS slots. GLONASS is offset +64
-	 * in NMEA (so GLONASS slot 1 -> PRN 65). This is a coarse match
-	 * that assigns "used" on GPS PRNs 1..32 and relies on the GPS-only
-	 * stream. If the 1421 ever emits multi-constellation GSA, a more
-	 * careful mapping is needed. */
-	uint8_t used_prns[12];
-	int used_count = 0;
-	for (int i = 0; i < 12; i++) {
-		if (f[3 + i][0]) used_prns[used_count++] = (uint8_t)atoi(f[3 + i]);
+/* NMEA numbers SBAS satellites 33..64 (as GPS) and GLONASS 65..96. */
+static uint8_t gnss_from_prn(uint8_t gnss_id, int prn) {
+	if (gnss_id == 0 && prn >= 33 && prn <= 64)   return 1;
+	if (gnss_id == 0 && prn >= 65 && prn <= 96)   return 6;
+	if (gnss_id == 0 && prn >= 193 && prn <= 202) return 5;
+	return gnss_id;
+}
+
+static void mark_used(const struct nmea_state *s, struct gnss_sv *sats, uint8_t n) {
+	for (uint8_t i = 0; i < n; i++) {
+		uint8_t g = sats[i].gnss_id, id = sats[i].svid;
+		sats[i].used = g < 8 ? (uint8_t)((s->used[g][id >> 3] >> (id & 7)) & 1) : 0;
 	}
-	/* Reset and re-mark. */
-	for (uint8_t i = 0; i < sv->num_ch; i++) sv->sats[i].used = 0;
-	for (uint8_t i = 0; i < sv->num_ch; i++) {
-		for (int k = 0; k < used_count; k++) {
-			if (sv->sats[i].svid == used_prns[k] &&
-			    sv->sats[i].gnss_id == 0) {  /* GPS only for now */
-				sv->sats[i].used = 1;
-				break;
-			}
+}
+
+static int handle_gsa(struct nmea_state *s, const char *talker, char **f, int nf,
+                      struct gnss_pvt *pvt, struct gnss_svinfo *sv) {
+	/* $xxGSA,A,3,<PRN1>,<PRN2>,...,<PRN12>,<PDOP>,<HDOP>,<VDOP>[,<system>]*CS
+	 * Fields 3..14 are the PRNs currently used in the fix. A receiver using
+	 * several constellations sends one GSA each: with talker GN, and from
+	 * NMEA 4.1 on with the system ID in the last field. */
+	static const uint8_t system_id[] = {0, 0, 6, 2, 3, 5};
+	if (nf < 15) return 0;
+
+	uint8_t gnss_id = talker_to_gnss_id(talker);
+	int known = strncmp(talker, "GN", 2) != 0;
+	if (nf > 18 && f[18][0]) {
+		int sys = atoi(f[18]);
+		if (sys >= 1 && sys < (int)sizeof system_id) {
+			gnss_id = system_id[sys];
+			known = 1;
 		}
 	}
+
+	int fix = atoi(f[2]);
+	if (fix >= 1 && fix <= 3) {
+		s->gsa_seen = 1;
+		pvt->fix_type = (uint8_t)(fix == 1 ? 0 : fix);
+	}
+
+	uint8_t cleared = 0;
+	if (known) {  /* also when no satellite of this system is in use */
+		memset(s->used[gnss_id], 0, sizeof s->used[gnss_id]);
+		cleared = (uint8_t)(1u << gnss_id);
+	}
+	for (int i = 0; i < 12; i++) {
+		int prn = atoi(f[3 + i]);
+		if (prn < 1 || prn > 255) continue;
+		uint8_t g = gnss_from_prn(gnss_id, prn);
+		if (!(cleared & (1u << g))) {
+			memset(s->used[g], 0, sizeof s->used[g]);
+			cleared = (uint8_t)(cleared | (1u << g));
+		}
+		s->used[g][prn >> 3] = (uint8_t)(s->used[g][prn >> 3] | (1u << (prn & 7)));
+	}
+	if (fix == 1) memset(s->used, 0, sizeof s->used);
+	mark_used(s, sv->sats, sv->num_ch);
 	return NMEA_GOT_SV;
 }
 
@@ -159,7 +199,6 @@ static int handle_gsv(struct nmea_state *s, const char *talker,
 	if (msg_num == 1) {
 		purge_gnss(s, gnss_id);
 		s->expect_msg[gnss_id] = 1;
-		s->total_msg[gnss_id]  = (uint8_t)total_msgs;
 	}
 	if (msg_num != s->expect_msg[gnss_id]) {
 		/* out of order; reset and wait for next msg 1 */
@@ -174,17 +213,21 @@ static int handle_gsv(struct nmea_state *s, const char *talker,
 		if (!f[base][0]) continue;  /* blank SV slot */
 		if (s->work_count >= 64) break;
 		struct gnss_sv *e = &s->work[s->work_count++];
-		e->gnss_id = gnss_id;
 		e->svid    = (uint8_t)atoi(f[base]);
+		e->gnss_id = gnss_id;
 		e->elev    = (int8_t)atoi(f[base + 1]);
 		e->azim    = (int16_t)atoi(f[base + 2]);
 		e->cno     = (uint8_t)atoi(f[base + 3]);
-		e->used    = 0;  /* GSV doesn't tell us; GGA gives sats-used count */
+		e->used    = 0;  /* set from the last GSA below */
 	}
 
 	if (msg_num == total_msgs) {
 		/* Commit working buffer to output. */
-		for (uint8_t i = 0; i < s->work_count; i++) sv->sats[i] = s->work[i];
+		for (uint8_t i = 0; i < s->work_count; i++) {
+			sv->sats[i] = s->work[i];
+			sv->sats[i].gnss_id = gnss_from_prn(s->work[i].gnss_id, s->work[i].svid);
+		}
+		mark_used(s, sv->sats, s->work_count);
 		sv->num_ch = s->work_count;
 		sv->valid  = 1;
 		return NMEA_GOT_SV;
@@ -216,9 +259,9 @@ int nmea_feed(struct nmea_state *s, const char *line,
 	const char *sentence = fields[0] + 2;  /* skip talker ID */
 	const char *talker   = fields[0];      /* "GP", "GN", "GL", ... */
 
-	if (strcmp(sentence, "GGA") == 0) return handle_gga(fields, nf, pvt);
+	if (strcmp(sentence, "GGA") == 0) return handle_gga(s, fields, nf, pvt);
 	if (strcmp(sentence, "RMC") == 0) return handle_rmc(fields, nf, pvt);
-	if (strcmp(sentence, "GSA") == 0) return handle_gsa(fields, nf, sv);
+	if (strcmp(sentence, "GSA") == 0) return handle_gsa(s, talker, fields, nf, pvt, sv);
 	if (strcmp(sentence, "GSV") == 0) return handle_gsv(s, talker, fields, nf, sv);
 	return 0;
 }

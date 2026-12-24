@@ -14,7 +14,10 @@ struct nmea_state {
 	struct gnss_sv work[64];
 	uint8_t work_count;
 	uint8_t expect_msg[8];  /* next GSV msg_num expected per gnss_id */
-	uint8_t total_msg[8];   /* total_msgs announced per gnss_id */
+	uint8_t used[8][32];    /* satellites in use per gnss_id, one bit per
+	                         * svid. Kept here because receivers send GSA
+	                         * before the GSV sentences it refers to. */
+	int     gsa_seen;       /* fix type comes from GSA, not GGA */
 };
 
 void nmea_state_init(struct nmea_state *s);

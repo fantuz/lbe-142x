@@ -5,6 +5,7 @@
 #ifdef _WIN32
 
 #include "lbe_transport.h"
+#include "lbe_error.h"
 
 #include <libusb.h>
 #include <stdio.h>
@@ -55,101 +56,131 @@ struct lbe_transport {
 	int interface_claimed;
 };
 
-static int libusb_ref = 0;
+static int libusb_users = 0;
 
-static const char *pid_to_name(uint16_t pid) {
-	switch (pid) {
-	case 0x2443: return "LBE-1420";
-	case 0x2444: return "LBE-1421";
-	case 0x226f: return "LBE-1423";
-	case 0x2211: return "LBE-Mini";
-	default:     return "LBE-???";
+static int usb_ref(void) {
+	if (libusb_users == 0) {
+		int rc = libusb_init(NULL);
+		if (rc < 0)
+			return lbe_fail(LBE_E_IO, "libusb_init: %s", libusb_error_name(rc));
 	}
+	libusb_users++;
+	return LBE_OK;
+}
+
+static void usb_unref(void) {
+	if (libusb_users > 0 && --libusb_users == 0) libusb_exit(NULL);
+}
+
+/* "usb:BUS-PORT.PORT": stays the same while the device stays plugged in. */
+static void device_path(libusb_device *d, char *out, size_t n) {
+	uint8_t ports[8];
+	int count = libusb_get_port_numbers(d, ports, (int)sizeof ports);
+	int len = snprintf(out, n, "usb:%u", libusb_get_bus_number(d));
+	for (int i = 0; i < count && len > 0 && (size_t)len < n; i++)
+		len += snprintf(out + len, n - (size_t)len, "%c%u",
+		                i ? '.' : '-', ports[i]);
+	if (count <= 0 && len > 0 && (size_t)len < n)
+		snprintf(out + len, n - (size_t)len, "@%u",
+		         libusb_get_device_address(d));
+}
+
+static void read_string(libusb_device_handle *h, uint8_t index,
+                        char *out, size_t n) {
+	unsigned char buf[128];
+	out[0] = '\0';
+	if (!index) return;
+	int got = libusb_get_string_descriptor_ascii(h, index, buf,
+	                                             (int)sizeof buf);
+	size_t i = 0;
+	for (; got > 0 && i < (size_t)got && buf[i] && i + 1 < n; i++)
+		out[i] = (buf[i] >= 0x20 && buf[i] < 0x7F) ? (char)buf[i] : '?';
+	out[i] = '\0';
+}
+
+int lbe_transport_list(uint16_t vid, const uint16_t *pids,
+                       struct lbe_usb_info *out, int max) {
+	int rc = usb_ref();
+	if (rc < 0) return rc;
+	libusb_device **devs;
+	ssize_t cnt = libusb_get_device_list(NULL, &devs);
+	if (cnt < 0) {
+		usb_unref();
+		return lbe_fail(LBE_E_IO, "libusb_get_device_list: %s",
+		                libusb_error_name((int)cnt));
+	}
+
+	int n = 0;
+	for (ssize_t i = 0; i < cnt && n < max; i++) {
+		struct libusb_device_descriptor desc;
+		if (libusb_get_device_descriptor(devs[i], &desc) < 0) continue;
+		if (desc.idVendor != vid) continue;
+		const uint16_t *p = pids;
+		while (*p && *p != desc.idProduct) p++;
+		if (!*p) continue;
+
+		struct lbe_usb_info *info = &out[n++];
+		memset(info, 0, sizeof *info);
+		info->pid = desc.idProduct;
+		info->bcd_device = desc.bcdDevice;
+		device_path(devs[i], info->path, sizeof info->path);
+		libusb_device_handle *h = NULL;
+		if (libusb_open(devs[i], &h) == 0) {
+			info->accessible = 1;
+			read_string(h, desc.iSerialNumber, info->serial, sizeof info->serial);
+			read_string(h, desc.iProduct, info->product, sizeof info->product);
+			libusb_close(h);
+		}
+	}
+	libusb_free_device_list(devs, 1);
+	usb_unref();
+	return n;
 }
 
 struct lbe_transport *lbe_transport_open(uint16_t vid,
-                                          const uint16_t *pids,
-                                          uint16_t preferred_pid,
-                                          uint16_t *out_pid) {
-	if (!libusb_ref) {
-		int rc = libusb_init(NULL);
-		if (rc < 0) {
-			fprintf(stderr, "libusb_init: %s\n", libusb_error_name(rc));
-			return NULL;
-		}
-	}
-	libusb_ref++;
+                                          const struct lbe_usb_info *info,
+                                          int *err) {
+	*err = usb_ref();
+	if (*err < 0) return NULL;
 
 	libusb_device **devs;
 	ssize_t cnt = libusb_get_device_list(NULL, &devs);
 	if (cnt < 0) {
-		fprintf(stderr, "libusb_get_device_list: %s\n", libusb_error_name((int)cnt));
-		if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
-		return NULL;
-	}
-
-	/* Pass 1: enumerate matches. If preferred_pid is set, only devices
-	 * with that exact PID count. Otherwise any PID in the supported list
-	 * counts -- if more than one matches we list them and refuse to open. */
-	ssize_t match_idx[8];
-	uint16_t match_pid[8];
-	int match_count = 0;
-	for (ssize_t i = 0; i < cnt && match_count < 8; i++) {
-		struct libusb_device_descriptor desc;
-		if (libusb_get_device_descriptor(devs[i], &desc) < 0) continue;
-		if (desc.idVendor != vid) continue;
-		if (preferred_pid) {
-			if (desc.idProduct != preferred_pid) continue;
-		} else {
-			int ok = 0;
-			for (const uint16_t *p = pids; *p; p++)
-				if (desc.idProduct == *p) { ok = 1; break; }
-			if (!ok) continue;
-		}
-		match_idx[match_count] = i;
-		match_pid[match_count] = desc.idProduct;
-		match_count++;
-	}
-
-	if (match_count == 0) {
-		if (preferred_pid)
-			fprintf(stderr, "No device with VID %04x PID %04x found\n",
-			        vid, preferred_pid);
-		else
-			fprintf(stderr, "LBE device not found\n");
-		libusb_free_device_list(devs, 1);
-		if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
-		return NULL;
-	}
-	if (match_count > 1 && !preferred_pid) {
-		fprintf(stderr, "Multiple LBE devices found -- select one with --pid 0xNNNN:\n");
-		for (int k = 0; k < match_count; k++)
-			fprintf(stderr, "  %s  (PID 0x%04x)\n",
-			        pid_to_name(match_pid[k]), match_pid[k]);
-		libusb_free_device_list(devs, 1);
-		if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
+		*err = lbe_fail(LBE_E_IO, "libusb_get_device_list: %s",
+		                libusb_error_name((int)cnt));
+		usb_unref();
 		return NULL;
 	}
 
 	libusb_device_handle *h = NULL;
-	int rc = libusb_open(devs[match_idx[0]], &h);
-	if (rc < 0) {
-		fprintf(stderr, "libusb_open: %s\n", libusb_error_name(rc));
-		libusb_free_device_list(devs, 1);
-		if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
-		return NULL;
+	int rc = LIBUSB_ERROR_NO_DEVICE;
+	for (ssize_t i = 0; i < cnt; i++) {
+		struct libusb_device_descriptor desc;
+		char path[sizeof info->path];
+		if (libusb_get_device_descriptor(devs[i], &desc) < 0) continue;
+		if (desc.idVendor != vid || desc.idProduct != info->pid) continue;
+		device_path(devs[i], path, sizeof path);
+		if (strcmp(path, info->path) != 0) continue;
+		rc = libusb_open(devs[i], &h);
+		break;
 	}
-	struct lbe_transport *t = calloc(1, sizeof *t);
-	if (!t) {
+	libusb_free_device_list(devs, 1);
+
+	struct lbe_transport *t = NULL;
+	if (rc < 0) {
+		*err = lbe_fail(rc == LIBUSB_ERROR_ACCESS ? LBE_E_ACCESS :
+		                rc == LIBUSB_ERROR_NO_DEVICE ? LBE_E_NOT_FOUND : LBE_E_IO,
+		                "cannot open %s: %s. Close other programs that use the "
+		                "device", info->path, libusb_error_name(rc));
+	} else if ((t = calloc(1, sizeof *t)) == NULL) {
 		libusb_close(h);
-		libusb_free_device_list(devs, 1);
-		if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
+		*err = lbe_fail(LBE_E_IO, "out of memory");
+	}
+	if (!t) {
+		usb_unref();
 		return NULL;
 	}
 	t->handle = h;
-	t->interface_claimed = 0;
-	if (out_pid) *out_pid = match_pid[0];
-	libusb_free_device_list(devs, 1);
 	return t;
 }
 
@@ -158,7 +189,7 @@ void lbe_transport_close(struct lbe_transport *t) {
 	if (t->interface_claimed) libusb_release_interface(t->handle, 0);
 	libusb_close(t->handle);
 	free(t);
-	if (libusb_ref > 0 && --libusb_ref == 0) libusb_exit(NULL);
+	usb_unref();
 }
 
 /* libusb on Windows (WinUSB backend) reads/writes the FULL HID max-packet
@@ -183,16 +214,15 @@ int lbe_transport_feat_set(struct lbe_transport *t, uint8_t report_id,
 			LIBUSB_REQUEST_SET_REPORT, wValue, 0x0000,
 			xfer, LBE_REPORT_SIZE,
 			LBE_CTRL_TIMEOUT_MS);
-	if (rc < 0) {
-		fprintf(stderr, "SET_REPORT id=0x%02X: %s\n",
-		        report_id, libusb_error_name(rc));
-		return -1;
-	}
+	if (rc < 0)
+		return lbe_fail(rc == LIBUSB_ERROR_TIMEOUT ? LBE_E_TIMEOUT : LBE_E_IO,
+		                "sending command 0x%02X failed: %s",
+		                data[0], libusb_error_name(rc));
 	return 0;
 }
 
-static int feat_get_impl(struct lbe_transport *t, uint8_t report_id,
-                         uint8_t *data, int verbose) {
+int lbe_transport_feat_get(struct lbe_transport *t, uint8_t report_id,
+                            uint8_t *data) {
 	uint8_t xfer[LBE_WIN_XFER_BUF] = {0};
 	uint16_t wValue = ((uint16_t)LIBUSB_REPORT_TYPE_FEATURE << 8) | report_id;
 	uint8_t bmRequestType = (uint8_t)LIBUSB_ENDPOINT_IN
@@ -202,11 +232,9 @@ static int feat_get_impl(struct lbe_transport *t, uint8_t report_id,
 			LIBUSB_REQUEST_GET_REPORT, wValue, 0x0000,
 			xfer, LBE_WIN_XFER_BUF,
 			LBE_CTRL_TIMEOUT_MS);
-	if (rc < 0) {
-		if (verbose) fprintf(stderr, "GET_REPORT id=0x%02X: %s\n",
-		                      report_id, libusb_error_name(rc));
-		return -1;
-	}
+	if (rc < 0)
+		return lbe_fail(rc == LIBUSB_ERROR_TIMEOUT ? LBE_E_TIMEOUT : LBE_E_IO,
+		                "reading the settings failed: %s", libusb_error_name(rc));
 	/* For numbered-RID devices (LBE-1420/1421/1423, RID 0x4B and opcode
 	 * RIDs), WinUSB returns one extra prefix byte ahead of the firmware's
 	 * RID echo that Linux hidraw does not surface. Skip it so the byte
@@ -217,22 +245,12 @@ static int feat_get_impl(struct lbe_transport *t, uint8_t report_id,
 	return 0;
 }
 
-int lbe_transport_feat_get(struct lbe_transport *t, uint8_t report_id,
-                            uint8_t *data) {
-	return feat_get_impl(t, report_id, data, 1);
-}
-
-int lbe_transport_feat_get_quiet(struct lbe_transport *t, uint8_t report_id,
-                                  uint8_t *data) {
-	return feat_get_impl(t, report_id, data, 0);
-}
-
 int lbe_transport_claim(struct lbe_transport *t) {
 	if (!t || t->interface_claimed) return 0;
 	int rc = libusb_claim_interface(t->handle, 0);
 	if (rc == 0) { t->interface_claimed = 1; return 0; }
-	fprintf(stderr, "libusb_claim_interface(0): %s\n", libusb_error_name(rc));
-	return -1;
+	return lbe_fail(rc == LIBUSB_ERROR_BUSY ? LBE_E_ACCESS : LBE_E_IO,
+	                "claiming the USB interface failed: %s", libusb_error_name(rc));
 }
 
 void lbe_transport_release(struct lbe_transport *t) {
@@ -254,7 +272,9 @@ int lbe_transport_read_input(struct lbe_transport *t, uint8_t ep,
 	int rc = libusb_interrupt_transfer(t->handle, ep, xfer, ask,
 	                                    &transferred, timeout_ms);
 	if (rc == LIBUSB_ERROR_TIMEOUT) return 0;
-	if (rc < 0) return -1;
+	if (rc < 0)
+		return lbe_fail(LBE_E_IO, "reading from the device failed: %s",
+		                libusb_error_name(rc));
 	if ((size_t)transferred > len) transferred = (int)len;
 	memcpy(buf, xfer, (size_t)transferred);
 	return transferred;

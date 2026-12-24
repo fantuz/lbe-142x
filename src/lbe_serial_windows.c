@@ -5,6 +5,7 @@
 #ifdef _WIN32
 
 #include "lbe_serial.h"
+#include "lbe_error.h"
 #include "lbe_platform.h"
 
 #include <windows.h>
@@ -18,7 +19,7 @@ struct lbe_serial {
 	int    rx_len;
 };
 
-struct lbe_serial *lbe_serial_open(const char *path) {
+struct lbe_serial *lbe_serial_open(const char *path, int *err) {
 	/* COM1..COM9 work bare; COM10+ must use the \\.\ namespace. Just
 	 * always prefix it; both forms accept \\.\COMx. */
 	char full[64];
@@ -27,7 +28,11 @@ struct lbe_serial *lbe_serial_open(const char *path) {
 	HANDLE h = CreateFileA(full, GENERIC_READ | GENERIC_WRITE, 0, NULL,
 	                        OPEN_EXISTING, 0, NULL);
 	if (h == INVALID_HANDLE_VALUE) {
-		fprintf(stderr, "CreateFile %s: error %lu\n", path, GetLastError());
+		DWORD e = GetLastError();
+		*err = lbe_fail(e == ERROR_ACCESS_DENIED ? LBE_E_ACCESS : LBE_E_IO,
+		                "cannot open %s: %s", path,
+		                e == ERROR_ACCESS_DENIED ? "used by another program" :
+		                e == ERROR_FILE_NOT_FOUND ? "no such port" : "system error");
 		return NULL;
 	}
 
@@ -35,7 +40,7 @@ struct lbe_serial *lbe_serial_open(const char *path) {
 	memset(&dcb, 0, sizeof dcb);
 	dcb.DCBlength = sizeof dcb;
 	if (!GetCommState(h, &dcb)) {
-		fprintf(stderr, "GetCommState: %lu\n", GetLastError());
+		*err = lbe_fail(LBE_E_IO, "%s: GetCommState failed", path);
 		CloseHandle(h);
 		return NULL;
 	}
@@ -46,7 +51,7 @@ struct lbe_serial *lbe_serial_open(const char *path) {
 	dcb.fBinary      = TRUE;
 	dcb.fAbortOnError = FALSE;
 	if (!SetCommState(h, &dcb)) {
-		fprintf(stderr, "SetCommState: %lu\n", GetLastError());
+		*err = lbe_fail(LBE_E_IO, "%s: SetCommState failed", path);
 		CloseHandle(h);
 		return NULL;
 	}
@@ -68,7 +73,11 @@ struct lbe_serial *lbe_serial_open(const char *path) {
 	EscapeCommFunction(h, SETRTS);
 
 	struct lbe_serial *s = calloc(1, sizeof *s);
-	if (!s) { CloseHandle(h); return NULL; }
+	if (!s) {
+		CloseHandle(h);
+		*err = lbe_fail(LBE_E_IO, "out of memory");
+		return NULL;
+	}
 	s->h = h;
 	return s;
 }
@@ -89,7 +98,7 @@ int lbe_serial_get_dcd(struct lbe_serial *s) {
 int lbe_serial_readline(struct lbe_serial *s, char *buf, size_t n,
                         int timeout_ms) {
 	if (!s || !buf || n < 2) return -1;
-	DWORD deadline = GetTickCount() + (DWORD)timeout_ms;
+	DWORD start = GetTickCount();
 	while (1) {
 		/* Is there a line already in the buffer? */
 		char *nl = (char *)memchr(s->rx, '\n', (size_t)s->rx_len);
@@ -105,26 +114,27 @@ int lbe_serial_readline(struct lbe_serial *s, char *buf, size_t n,
 			s->rx_len -= consumed;
 			return (int)line_len;
 		}
-		if (GetTickCount() >= deadline) return 0;
+		if (GetTickCount() - start >= (DWORD)timeout_ms) return 0;
 
 		if (s->rx_len >= (int)sizeof s->rx - 1) s->rx_len = 0;
 		DWORD got = 0;
 		BOOL ok = ReadFile(s->h, s->rx + s->rx_len,
 		                   (DWORD)(sizeof s->rx - (size_t)s->rx_len),
 		                   &got, NULL);
-		if (!ok) return -1;
+		if (!ok) return lbe_fail(LBE_E_IO, "serial port: device disconnected");
 		if (got > 0) s->rx_len += (int)got;
 	}
 }
 
-int lbe_serial_find_nmea(char *out, size_t n) {
+int lbe_serial_find(const struct lbe_usb_info *info, char *out, size_t n) {
+	(void)info;
 	/* QueryDosDevice lists all defined NT device names; COM ports look
 	 * like "COM12". Walk them; try each, sniff for "$G" within 1 s. */
 	char dbg_buf[2];
 	int debug = lbe_getenv("LBE_NMEA_DEBUG", dbg_buf, sizeof dbg_buf);
 	char names[32768];
 	DWORD len = QueryDosDeviceA(NULL, names, sizeof names);
-	if (len == 0) { if (debug) fprintf(stderr, "QueryDosDevice: %lu\n", GetLastError()); return -1; }
+	if (len == 0 && debug) fprintf(stderr, "QueryDosDevice: %lu\n", GetLastError());
 	for (DWORD off = 0; off < len; ) {
 		const char *name = names + off;
 		size_t sl = strlen(name);
@@ -133,7 +143,8 @@ int lbe_serial_find_nmea(char *out, size_t n) {
 		if (strncmp(name, "COM", 3) != 0) continue;
 		if (debug) fprintf(stderr, "trying %s\n", name);
 
-		struct lbe_serial *s = lbe_serial_open(name);
+		int err = 0;
+		struct lbe_serial *s = lbe_serial_open(name, &err);
 		if (!s) { if (debug) fprintf(stderr, "  open failed\n"); continue; }
 		DWORD t0 = GetTickCount();
 		int found = 0;
@@ -149,10 +160,11 @@ int lbe_serial_find_nmea(char *out, size_t n) {
 		lbe_serial_close(s);
 		if (found) {
 			_snprintf_s(out, n, _TRUNCATE, "%s", name);
-			return 0;
+			return LBE_OK;
 		}
 	}
-	return -1;
+	return lbe_fail(LBE_E_NOT_FOUND, "no serial port with GPS data found. If "
+	                "you know it, use --port COM12");
 }
 
 #endif

@@ -1,99 +1,123 @@
-import serial
+#!/usr/bin/env python3
+"""Print the NMEA sentences of an LBE-1420, 1421 or 1423 as Python dicts.
+
+A starting point for scripts of your own; `lbe-142x --monitor --json` gives
+the same data ready-made. Needs pyserial (pip install pyserial).
+
+    python3 read_nmea.py [PORT]     default /dev/ttyACM0, on Windows e.g. COM5
+"""
+
+import sys
+
+
+def checksum_ok(line):
+    body, star, checksum = line[1:].partition("*")
+    value = 0
+    for char in body:
+        value ^= ord(char)
+    try:
+        return bool(star) and int(checksum[:2], 16) == value
+    except ValueError:
+        return False
+
+
+def position(value, hemisphere):
+    return value + " " + hemisphere if value else None
+
 
 def parse_rmc(fields):
     return {
         "type": "RMC",
         "utc": fields[1],
         "status": "valid" if fields[2] == "A" else "no_fix",
-        "lat": fields[3] + " " + fields[4] if fields[3] else None,
-        "lon": fields[5] + " " + fields[6] if fields[5] else None,
+        "lat": position(fields[3], fields[4]),
+        "lon": position(fields[5], fields[6]),
         "speed_knots": fields[7] or None,
         "course": fields[8] or None,
         "date": fields[9] or None,
     }
 
+
 def parse_gga(fields):
     return {
         "type": "GGA",
         "utc": fields[1],
-        "lat": fields[2] + " " + fields[3] if fields[2] else None,
-        "lon": fields[4] + " " + fields[5] if fields[4] else None,
+        "lat": position(fields[2], fields[3]),
+        "lon": position(fields[4], fields[5]),
         "fix_quality": fields[6],
         "sats_used": fields[7],
-        "hdop": fields[8],
+        "hdop": fields[8] or None,
         "altitude_m": fields[9] or None,
     }
 
+
 def parse_gsa(fields):
-    used_prns = [f for f in fields[3:15] if f]
     return {
         "type": "GSA",
         "mode": fields[1],
         "fix_type": fields[2],   # 1=no fix, 2=2D, 3=3D
-        "used_prns": used_prns,
-        "pdop": fields[15] if len(fields) > 15 else None,
-        "hdop": fields[16] if len(fields) > 16 else None,
-        "vdop": fields[17].split("*")[0] if len(fields) > 17 else None,
+        "used_prns": [f for f in fields[3:15] if f],
+        "pdop": fields[15] or None,
+        "hdop": fields[16] or None,
+        "vdop": fields[17] or None,
     }
 
+
 def parse_gsv(fields):
-    sats_in_view = fields[3]
-    sats = []
+    satellites = []
+    # Groups of four; NMEA 4.1 adds a single signal ID at the end.
     for i in range(4, len(fields) - 3, 4):
-        prn = fields[i]
-        elev = fields[i+1] if i+1 < len(fields) else ""
-        az = fields[i+2] if i+2 < len(fields) else ""
-        snr = fields[i+3].split("*")[0] if i+3 < len(fields) else ""
+        prn, elevation, azimuth, snr = fields[i:i + 4]
         if prn:
-            sats.append({
+            satellites.append({
                 "prn": prn,
-                "elevation": elev,
-                "azimuth": az,
-                "snr": snr or None
+                "elevation": elevation or None,
+                "azimuth": azimuth or None,
+                "snr": snr or None,
             })
     return {
         "type": "GSV",
         "msg_num": fields[2],
         "total_msgs": fields[1],
-        "sats_in_view": sats_in_view,
-        "satellites": sats,
+        "sats_in_view": fields[3],
+        "satellites": satellites,
     }
 
+
+# Sentence: (parser, number of fields it needs)
+PARSERS = {
+    "RMC": (parse_rmc, 10),
+    "GGA": (parse_gga, 10),
+    "GSA": (parse_gsa, 18),
+    "GSV": (parse_gsv, 4),
+}
+
+
 def parse_nmea(line):
-    if not line.startswith("$"):
+    """Dict for a known sentence with a correct checksum, else None."""
+    line = line.strip()
+    if not line.startswith("$") or not checksum_ok(line):
         return None
+    fields = line.partition("*")[0].split(",")
+    parser, count = PARSERS.get(fields[0][3:], (None, 0))   # skip "$" and talker
+    if parser is None or len(fields) < count:
+        return None
+    return parser(fields)
 
-    fields = line.strip().split(",")
-    sentence = fields[0][3:]  # e.g. RMC, GGA, GSA, GSV
 
-    if sentence == "RMC":
-        return parse_rmc(fields)
-    elif sentence == "GGA":
-        return parse_gga(fields)
-    elif sentence == "GSA":
-        return parse_gsa(fields)
-    elif sentence == "GSV":
-        return parse_gsv(fields)
-    return None
+def main():
+    import serial   # pyserial
 
-ser = serial.Serial("/dev/ttyACM0", 9600, timeout=1)
+    port = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyACM0"
+    with serial.Serial(port, 9600, timeout=1) as ser:
+        while True:
+            parsed = parse_nmea(ser.readline().decode(errors="ignore"))
+            if parsed:
+                print(parsed, flush=True)
 
-while True:
-    line = ser.readline().decode(errors="ignore").strip()
-    if not line:
-        continue
 
-    #print("RAW:", line)
-    parsed = parse_nmea(line)
-    if parsed:
-        print("PARSED:", parsed)
-
-#import serial
-
-#ser = serial.Serial('/dev/ttyACM0', 9600, timeout=1)   # Linux example
-# On Windows use something like 'COM5'
-
-#while True:
- #   line = ser.readline().decode(errors='ignore').strip()
-  #  if line:
-   #     print(line)
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

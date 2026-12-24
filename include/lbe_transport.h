@@ -9,24 +9,34 @@
 #include <stddef.h>
 
 #define LBE_REPORT_SIZE 60
+/* Shortest settings report that still holds every field we decode. */
+#define LBE_REPORT_MIN  21
 
 /* Opaque transport handle. The concrete struct lives in the
  * platform-specific transport .c file. */
 struct lbe_transport;
 
-/* Open the USB device matching the VID and any PID in the
- * zero-terminated list. Returns NULL if no matching device was found
- * or the OS refused to open it; writes the matched PID into *out_pid
- * (if non-NULL) on success.
- *
- * If preferred_pid != 0, only devices with that exact PID are
- * considered. If preferred_pid == 0 and more than one matching device
- * is present, the call fails after listing the matches on stderr --
- * pass a specific PID to disambiguate. */
+/* What the USB descriptors say about an attached device. */
+struct lbe_usb_info {
+	uint16_t pid;
+	uint16_t bcd_device;   /* firmware version in BCD; 0 = unknown */
+	int      accessible;   /* 1 = may be opened, 0 = no permission/driver */
+	char     path[128];    /* /dev/hidrawN, or usb:BUS-PORT on Windows */
+	char     serial[64];   /* "" if the device reports none */
+	char     product[64];
+};
+
+/* Fill `out` with the attached devices of vendor `vid` whose PID is in the
+ * zero-terminated list, without sending them anything. Returns the number
+ * of devices found (at most `max`) or a negative enum lbe_err. */
+int lbe_transport_list(uint16_t vid, const uint16_t *pids,
+                       struct lbe_usb_info *out, int max);
+
+/* Open a device returned by lbe_transport_list(). Returns NULL and records
+ * an error (*err = enum lbe_err) on failure. */
 struct lbe_transport *lbe_transport_open(uint16_t vid,
-                                          const uint16_t *pids,
-                                          uint16_t preferred_pid,
-                                          uint16_t *out_pid);
+                                          const struct lbe_usb_info *info,
+                                          int *err);
 void lbe_transport_close(struct lbe_transport *t);
 
 /* Send a HID Feature report.
@@ -41,7 +51,8 @@ void lbe_transport_close(struct lbe_transport *t);
  *
  * Internally the Linux backend translates to HIDIOCSFEATURE and the
  * Windows backend to libusb_control_transfer; both produce identical
- * USB traffic so the caller never needs to branch on platform. */
+ * USB traffic so the caller never needs to branch on platform.
+ * All transfer functions return a negative enum lbe_err on failure. */
 int lbe_transport_feat_set(struct lbe_transport *t, uint8_t report_id,
                             const uint8_t *data);
 
@@ -51,11 +62,6 @@ int lbe_transport_feat_set(struct lbe_transport *t, uint8_t report_id,
  * firmware's first real byte. */
 int lbe_transport_feat_get(struct lbe_transport *t, uint8_t report_id,
                             uint8_t *data);
-
-/* Same as lbe_transport_feat_get but suppresses the stderr message on
- * failure. Use for speculative/drain reads whose STALL is expected. */
-int lbe_transport_feat_get_quiet(struct lbe_transport *t, uint8_t report_id,
-                                  uint8_t *data);
 
 /* Claim/release the device's HID interface. Required on Windows
  * before any libusb_interrupt_transfer call. No-op on Linux (hidraw

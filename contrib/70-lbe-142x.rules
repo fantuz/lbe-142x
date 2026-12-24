@@ -1,0 +1,15 @@
+# Access to Leo Bodnar GPS clocks (USB vendor 1dd2) without root.
+#
+# Copy to /etc/udev/rules.d/ and replug the device. The .deb package installs
+# it already. The file name must sort before 73-seat-late.rules, or uaccess
+# has no effect.
+#
+# uaccess gives access to the user logged in at this computer. The group is
+# for remote logins: `sudo usermod -aG plugdev USER`. Change it if your
+# distribution has no plugdev group.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1dd2", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# The serial port with the NMEA data. ModemManager would probe it with modem
+# commands otherwise.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1dd2", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1dd2", ENV{ID_MM_DEVICE_IGNORE}="1"

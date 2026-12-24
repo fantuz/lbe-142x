@@ -4,304 +4,452 @@
  */
 #include "lbe_device.h"
 #include "lbe_common.h"
+#include "lbe_json.h"
+#include "lbe_model.h"
 #include "lbe_platform.h"
+#include "lbe_report.h"
+#include "lbe_settings.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define MODEL_GENERIC (-1)
+/* --- help --------------------------------------------------------------- */
 
-void print_usage(int model) {
-	int generic = (model == MODEL_GENERIC);
-	int is_1420 = (model == LBE_1420);
-	int is_mini = (model == LBE_MINI);
-	int is_1421 = (model == LBE_1421_DUALOUT);
-	unsigned long mf =
-		is_1420 ? LBE_1420_MAX_FREQ :
-		is_mini ? LBE_MINI_MAX_FREQ :
-		          LBE_1421_MAX_FREQ;
+#define H1420 1u
+#define H1421 2u  /* and 1423 */
+#define HMINI 4u
+#define HALL  7u
 
+struct help_line {
+	unsigned    models;
+	const char *option;
+	const char *text;
+};
+
+static const struct help_line help_lines[] = {
+	{ HALL,          "Settings (checked against the model before anything is sent, read back afterwards)", NULL },
+	{ HALL,          "--f1 <freq>",          "Set OUT1 frequency, save to flash" },
+	{ H1420 | H1421, "--f1t <freq>",         "Set OUT1 temporary frequency" },
+	{ H1421,         "--f2 <freq>",          "Set OUT2 frequency, save to flash" },
+	{ H1421,         "--f2t <freq>",         "Set OUT2 temporary frequency" },
+	{ HALL,          "",                     "<freq> is a whole number of Hz: 10000000, 10M, 10.5MHz, 10e6" },
+	{ HALL,          "--out <0|1>",          "Disable or enable the output(s)" },
+	{ H1421,         "--out1 <0|1>",         "Disable or enable OUT1 only" },
+	{ H1421,         "--out2 <0|1>",         "Disable or enable OUT2 only" },
+	{ H1420 | H1421, "--pll <0|1>",          "Set PLL(0) or FLL(1) mode" },
+	{ H1421,         "--pps <0|1>",          "Disable or enable 1PPS on OUT1" },
+	{ HALL,          "--pwr1 <0|1>",         "Set OUT1 power level: normal(0) or low(1)" },
+	{ H1421,         "--pwr2 <0|1>",         "Set OUT2 power level: normal(0) or low(1)" },
+	{ HMINI,         "--drive <8|16|24|32>", "Set OUT1 drive strength in mA" },
+	{ HALL,          "--restore <file>",     "Apply the settings of a file (from --backup, or your own preset)" },
+	{ HALL,          "--force",              "Restore the file of another clock of the same model" },
+	{ HALL,          "--dry-run",            "Check and show the changes, send nothing" },
+	{ HALL,          "--no-verify",          "Do not read the settings back" },
+
+	{ HALL,          "Information", NULL },
+	{ HALL,          "--list",               "List the attached devices with serial number and firmware" },
+	{ HALL,          "--status",             "Show lock state and settings" },
+	{ HALL,          "--check",              "Like --status, with exit code 3 unless GPS and PLL are locked" },
+	{ HALL,          "--watch <seconds>",    "Repeat --status, one line each time" },
+	{ HALL,          "--backup <file>",      "Save the settings to a file, before any change" },
+	{ HALL,          "--doctor",             "Check access, settings, antenna and lock of each device" },
+	{ HALL,          "--monitor",            "Live GPS display (UTC, lat/lon, altitude, CNR bars)" },
+	{ HALL,          "--no-position",        "Leave the position out of --monitor" },
+	{ H1420 | H1421, "--port <name>",        "Serial port for --monitor (e.g. COM12 or /dev/ttyACM0)" },
+	{ HALL,          "--count <n>",          "Stop --watch or --monitor after n updates" },
+	{ HMINI,         "--gps-info",           "Print u-blox GPS module SW/HW version (UBX-MON-VER)" },
+	{ HALL,          "--blink",              "Blink output LED(s) for 3 seconds" },
+	{ HALL,          "--json",               "Print JSON instead of text" },
+
+	{ HALL,          "Device selection (needed when more than one is attached)", NULL },
+	{ HALL,          "--serial <serial>",    "By serial number, see --list" },
+	{ HALL,          "--device <path>",      "By path, see --list" },
+	{ HALL,          "--pid <0xNNNN>",       "By model: 0x2443=1420, 0x2444=1421, 0x226f=1423, 0x2211=Mini" },
+
+	{ HALL,          "--help, --version",    "Show this help or the version" },
+};
+
+/* With exactly one device attached the help shows only what it supports. */
+static void print_usage(void) {
+	struct lbe_usb_info found[LBE_MAX_DEVICES];
+	unsigned models = HALL;
+	if (lbe_find_devices(NULL, found, LBE_MAX_DEVICES) == 1) {
+		const struct lbe_model_ops *m = lbe_model_by_pid(found[0].pid);
+		models = found[0].pid == PID_LBE_1420 ? H1420 :
+		         found[0].pid == PID_LBE_MINI ? HMINI : H1421;
+		printf("Options for the attached %s (%u to %u Hz):\n", m->name,
+		       m->min_freq, m->max_freq);
+	}
 	printf("Usage: lbe-142x [OPTIONS]\n");
-	printf("Options:\n");
-	printf("  --help                 Show this help\n");
-	printf("  --pid <0xNNNN>         Select a specific LBE device when more than one is attached\n");
-	printf("                         (0x2443=1420, 0x2444=1421, 0x226f=1423, 0x2211=Mini)\n");
+	for (size_t i = 0; i < sizeof help_lines / sizeof help_lines[0]; i++) {
+		const struct help_line *h = &help_lines[i];
+		if (!(h->models & models)) continue;
+		if (!h->text) { printf("\n%s:\n", h->option); continue; }
+		printf("  %-22s %s", h->option, h->text);
+		if (models == HALL && h->models != HALL)
+			printf(" (%s%s%s)",
+			       h->models & H1420 ? (h->models & H1421 ? "1420, " : "1420") : "",
+			       h->models & H1421 ? "1421, 1423" : "",
+			       h->models & HMINI ? "Mini" : "");
+		printf("\n");
+	}
+	printf("\nExit codes: 0 ok, 1 device or file error, 2 invalid option or value,\n"
+	       "3 not locked (--check), 4 the device reports other settings than sent.\n");
+}
 
-	if (generic)
-		printf("  --f1 <Hz>              Set OUT1 frequency, save to flash (1420 <=%lu, 1421 <=%lu, Mini <=%lu)\n",
-		       LBE_1420_MAX_FREQ, LBE_1421_MAX_FREQ, LBE_MINI_MAX_FREQ);
-	else
-		printf("  --f1 <Hz>              Set OUT1 frequency (1-%lu Hz), save to flash\n", mf);
+/* --- command line ------------------------------------------------------- */
 
-	if (generic || !is_mini)
-		printf("  --f1t <Hz>             Set OUT1 temporary frequency%s\n",
-		       generic ? " (not supported on Mini)" : "");
+struct cli {
+	struct lbe_selector sel;
+	struct lbe_settings settings;
+	struct lbe_monitor_opts monitor_opts;
+	const char *backup;
+	const char *restore;
+	unsigned watch;
+	int help, version, list, doctor, status, check, blink, monitor, gps_info;
+	int json, dry_run, no_verify, force;
+	int rawdump, rawdump_ms;
+	uint8_t rawdump_ep;
+};
 
-	if (generic || is_1421) {
-		printf("  --f2 <Hz>              Set OUT2 frequency, save to flash%s\n",
-		       generic ? " (LBE-1421/1423 only)" : "");
-		printf("  --f2t <Hz>             Set OUT2 temporary frequency%s\n",
-		       generic ? " (LBE-1421/1423 only)" : "");
+static int parse_number(const char *option, const char *text, unsigned long max,
+                        unsigned long *out) {
+	char *end;
+	unsigned long v = strtoul(text, &end, 0);
+	if (text[0] < '0' || text[0] > '9' || *end || v < 1 || v > max)
+		return lbe_fail(LBE_E_PARAM, "invalid value '%s' for %s", text, option);
+	*out = v;
+	return LBE_OK;
+}
+
+static int parse_args(int argc, char **argv, struct cli *c) {
+	struct flag { const char *name; int *target; } flags[] = {
+		{ "--help", &c->help }, { "-h", &c->help }, { "--version", &c->version },
+		{ "--list", &c->list }, { "--doctor", &c->doctor },
+		{ "--status", &c->status }, { "--check", &c->check },
+		{ "--blink", &c->blink }, { "--monitor", &c->monitor },
+		{ "--gps-info", &c->gps_info }, { "--json", &c->json },
+		{ "--dry-run", &c->dry_run }, { "--no-verify", &c->no_verify },
+		{ "--force", &c->force },
+		{ "--no-position", &c->monitor_opts.hide_position },
+	};
+	struct text { const char *name; const char **target; } texts[] = {
+		{ "--serial", &c->sel.serial }, { "--device", &c->sel.path },
+		{ "--backup", &c->backup }, { "--restore", &c->restore },
+		{ "--port", &c->monitor_opts.port },
+	};
+	int rc;
+
+	/* First, so that errors in the other options are reported as JSON too. */
+	for (int i = 1; i < argc; i++)
+		if (strcmp(argv[i], "--json") == 0) c->json = 1;
+
+	for (int i = 1; i < argc; i++) {
+		const char *a = argv[i];
+		const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+		size_t k;
+		unsigned long n = 0;
+
+		for (k = 0; k < sizeof flags / sizeof flags[0]; k++)
+			if (strcmp(a, flags[k].name) == 0) break;
+		if (k < sizeof flags / sizeof flags[0]) { *flags[k].target = 1; continue; }
+
+		if (strcmp(a, "--rawdump") == 0) {
+			/* Hidden RE helper: --rawdump [ep] [ms]. Defaults ep=0x81,
+			 * duration=2000. Reads interrupt-IN and hex-dumps frames. */
+			c->rawdump = 1;
+			c->rawdump_ep = 0x81;
+			c->rawdump_ms = 2000;
+			if (value && value[0] == '0') {
+				if ((rc = parse_number(a, value, 0xFF, &n)) < 0) return rc;
+				c->rawdump_ep = (uint8_t)n;
+				i++;
+				if (i + 1 < argc && argv[i + 1][0] != '-') {
+					if ((rc = parse_number(a, argv[++i], 3600000, &n)) < 0) return rc;
+					c->rawdump_ms = (int)n;
+				}
+			}
+			continue;
+		}
+
+		int setting = strncmp(a, "--", 2) == 0 ? lbe_setting_find(a + 2) : -1;
+		for (k = 0; k < sizeof texts / sizeof texts[0]; k++)
+			if (strcmp(a, texts[k].name) == 0) break;
+		int is_text  = k < sizeof texts / sizeof texts[0];
+		int is_pid   = strcmp(a, "--pid") == 0;
+		int is_watch = strcmp(a, "--watch") == 0;
+		int is_count = strcmp(a, "--count") == 0;
+		if (setting < 0 && !is_text && !is_pid && !is_watch && !is_count)
+			return lbe_fail(LBE_E_PARAM, "unknown option '%s', see --help", a);
+		if (!value || strncmp(value, "--", 2) == 0)
+			return lbe_fail(LBE_E_PARAM, "%s needs a value", a);
+		i++;
+
+		if (is_text) {
+			*texts[k].target = value;
+		} else if (setting >= 0) {
+			rc = lbe_settings_set(&c->settings, (enum lbe_setting)setting, value);
+			if (rc < 0) return rc;
+		} else {
+			unsigned long max = is_pid ? 0xFFFF : is_watch ? 86400 : 1000000000;
+			if ((rc = parse_number(a, value, max, &n)) < 0) return rc;
+			if (is_pid)        c->sel.pid = (uint16_t)n;
+			else if (is_watch) c->watch = (unsigned)n;
+			else               c->monitor_opts.count = (unsigned)n;
+		}
+	}
+	c->monitor_opts.json = c->json;
+
+	if (c->watch && c->monitor)
+		return lbe_fail(LBE_E_PARAM, "--watch and --monitor cannot be combined");
+	if (c->restore && (rc = lbe_settings_load(&c->settings, c->restore)) < 0)
+		return rc;
+	return LBE_OK;
+}
+
+/* --- commands ----------------------------------------------------------- */
+
+static int print_error(const struct cli *c, int code) {
+	if (c->json) {
+		struct lbe_json j;
+		json_init(&j, stdout);
+		json_obj(&j, NULL);
+		json_tri(&j, "ok", 0);
+		report_error_json(&j, code);
+		json_obj_end(&j);
+		json_end_line(&j);
+	} else {
+		fprintf(stderr, "Error: %s\n", lbe_error_text());
+	}
+	return lbe_error_exit_code(code);
+}
+
+static int list_devices(const struct cli *c) {
+	struct lbe_usb_info found[LBE_MAX_DEVICES];
+	int n = lbe_find_devices(&c->sel, found, LBE_MAX_DEVICES);
+	if (n < 0) return print_error(c, n);
+	if (c->json) {
+		struct lbe_json j;
+		json_init(&j, stdout);
+		json_obj(&j, NULL);
+		json_arr(&j, "devices");
+		for (int i = 0; i < n; i++) {
+			json_obj(&j, NULL);
+			report_device_json(&j, &found[i]);
+			json_obj_end(&j);
+		}
+		json_arr_end(&j);
+		json_tri(&j, "ok", n > 0);
+		json_obj_end(&j);
+		json_end_line(&j);
+	} else {
+		for (int i = 0; i < n; i++) report_device_text(&found[i]);
+		if (n == 0) fprintf(stderr, "No LBE-1420, 1421, 1423 or Mini found\n");
+	}
+	return n > 0 ? LBE_EXIT_OK : LBE_EXIT_DEVICE;
+}
+
+/* A settings file belongs to a model and, if it names one, to one clock. */
+static int check_origin(const struct cli *c, const struct lbe_device *dev) {
+	const struct lbe_usb_info *info = lbe_get_info(dev);
+	const char *model = lbe_get_model(dev)->name;
+	if (c->settings.model[0] && strcmp(c->settings.model, model) != 0)
+		return lbe_fail(LBE_E_PARAM, "%s is for an %s, this is an %s",
+		                c->restore, c->settings.model, model);
+	if (c->settings.serial[0] && strcmp(c->settings.serial, info->serial) != 0 && !c->force)
+		return lbe_fail(LBE_E_PARAM, "%s is from the clock with serial %s, this is "
+		                "%s. Use --force to apply it anyway", c->restore,
+		                c->settings.serial, info->serial[0] ? info->serial : "unknown");
+	return LBE_OK;
+}
+
+static void print_gps_info(struct lbe_json *j, int json, const struct lbe_gps_info *g) {
+	if (json) {
+		json_obj(j, "gps_module");
+		json_str(j, "software", g->sw_version);
+		json_str(j, "hardware", g->hw_version);
+		json_arr(j, "extensions");
+		for (int i = 0; i < g->extension_count; i++) json_str(j, NULL, g->extensions[i]);
+		json_arr_end(j);
+		json_obj_end(j);
+		return;
+	}
+	printf("u-blox GPS module:\n");
+	printf("  SW version : %s\n", g->sw_version);
+	printf("  HW version : %s\n", g->hw_version);
+	for (int i = 0; i < g->extension_count; i++)
+		printf("  Extension %d: %s\n", i + 1, g->extensions[i]);
+}
+
+/* Everything that is done once and ends up in one JSON object. */
+static int run_once(const struct cli *c, struct lbe_device *dev,
+                    struct lbe_settings *settings, struct lbe_json *j) {
+	const struct lbe_model_ops *m = lbe_get_model(dev);
+	int rc;
+
+	/* First everything that can be refused, then the backup, then writes. */
+	if (settings->has) {
+		if ((rc = check_origin(c, dev)) < 0) return rc;
+		if ((rc = lbe_settings_check(settings, m)) < 0) return rc;
+	}
+	if (c->backup) {
+		if ((rc = lbe_settings_save(dev, c->backup)) < 0) return rc;
+		if (c->json) json_str(j, "backup", c->backup);
+		else         printf("  Settings saved to %s\n", c->backup);
+	}
+	if (settings->has) {
+		struct lbe_change changes[LBE_SETTING_COUNT];
+		int count = 0;
+		rc = lbe_settings_apply(dev, settings, c->dry_run, changes, &count);
+		if (rc == LBE_OK && !c->dry_run && !c->no_verify)
+			rc = lbe_settings_verify(dev, changes, count);
+		if (c->json) report_changes_json(j, changes, count);
+		else         report_changes_text(changes, count);
+		if (rc < 0) return rc;
+	}
+	if (c->blink && !c->dry_run) {
+		if ((rc = lbe_blink_leds(dev)) < 0) return rc;
+		if (!c->json) printf("  Blink LED(s)\n");
+	}
+	if (c->gps_info) {
+		struct lbe_gps_info g;
+		if ((rc = lbe_gps_info(dev, &g)) < 0) return rc;
+		print_gps_info(j, c->json, &g);
+	}
+	if (c->rawdump && (rc = lbe_rawdump(dev, c->rawdump_ep, c->rawdump_ms)) < 0)
+		return rc;
+	return LBE_OK;
+}
+
+static int print_status(const struct cli *c, struct lbe_device *dev,
+                        struct lbe_json *j, int *locked) {
+	struct lbe_status st;
+	int rc = lbe_get_device_status(dev, &st, 1);
+	if (rc < 0) return rc;
+	*locked = lbe_is_locked(&st);
+	if (c->json) report_status_json(j, lbe_get_model(dev), &st);
+	else         report_status_text(lbe_get_model(dev), &st);
+	return LBE_OK;
+}
+
+/* Reads the status again and again; a clock that is unplugged is reported
+ * and picked up again when it comes back. */
+static int watch(const struct cli *c, struct lbe_device **dev) {
+	const struct lbe_usb_info info = *lbe_get_info(*dev);
+	struct lbe_selector same = { 0 };
+	same.pid = info.pid;
+	if (info.serial[0]) same.serial = info.serial;
+	else                same.path = info.path;
+	int rc = LBE_OK, locked = 0;
+
+	for (unsigned n = 0; !c->monitor_opts.count || n < c->monitor_opts.count; n++) {
+		struct lbe_status st;
+		if (n) lbe_sleep_ms((int)c->watch * 1000);
+		rc = *dev ? LBE_OK : lbe_open_device(&same, dev);
+		if (rc == LBE_OK) rc = lbe_get_device_status(*dev, &st, 1);
+		locked = rc == LBE_OK && lbe_is_locked(&st);
+
+		if (c->json) {
+			struct lbe_json j;
+			char now[32];
+			lbe_utc_now(now, sizeof now);
+			json_init(&j, stdout);
+			json_obj(&j, NULL);
+			json_str(&j, "time", now);
+			json_str(&j, "model", lbe_model_by_pid(info.pid)->name);
+			json_str(&j, "serial", info.serial);
+			if (rc == LBE_OK) report_status_json(&j, lbe_get_model(*dev), &st);
+			else              report_error_json(&j, rc);
+			json_tri(&j, "ok", rc == LBE_OK);
+			json_obj_end(&j);
+			json_end_line(&j);
+		} else if (rc == LBE_OK) {
+			report_status_line(&info, &st);
+		} else {
+			fprintf(stderr, "Error: %s\n", lbe_error_text());
+		}
+		if (rc < 0) {
+			lbe_close_device(*dev);
+			*dev = NULL;
+		}
+	}
+	if (rc < 0) return lbe_error_exit_code(rc);
+	return c->check && !locked ? LBE_EXIT_NOT_LOCKED : LBE_EXIT_OK;
+}
+
+static int run_device(struct cli *c) {
+	struct lbe_device *dev;
+	int rc = lbe_open_device(&c->sel, &dev);
+	if (rc < 0) return print_error(c, rc);
+
+	int show_status = (c->status || c->check) && !c->watch;
+	int once = c->settings.has || c->backup || c->blink || c->gps_info ||
+	           c->rawdump || show_status;
+	int locked = 1;
+
+	if (once) {
+		struct lbe_json j;
+		json_init(&j, stdout);
+		if (c->json) {
+			json_obj(&j, NULL);
+			json_obj(&j, "device");
+			report_device_json(&j, lbe_get_info(dev));
+			json_obj_end(&j);
+		} else {
+			printf("Connected to ");
+			report_device_text(lbe_get_info(dev));
+		}
+		rc = run_once(c, dev, &c->settings, &j);
+		if (rc == LBE_OK && show_status) rc = print_status(c, dev, &j, &locked);
+		if (c->json) {
+			if (rc < 0) report_error_json(&j, rc);
+			json_tri(&j, "ok", rc == LBE_OK);
+			json_obj_end(&j);
+			json_end_line(&j);
+		} else if (rc < 0) {
+			fflush(stdout);
+			fprintf(stderr, "Error: %s\n", lbe_error_text());
+		}
 	}
 
-	printf("  --out <0|1>            Enable or disable outputs\n");
-
-	if (generic || !is_mini)
-		printf("  --pll <0|1>            Set PLL(0) or FLL(1) mode%s\n",
-		       generic ? " (not supported on Mini)" : "");
-
-	if (generic || is_1421)
-		printf("  --pps <0|1>            Enable or disable 1PPS on OUT1%s\n",
-		       generic ? " (LBE-1421/1423 only)" : "");
-
-	printf("  --pwr1 <0|1>           Set OUT1 power level: normal(0) or low(1)\n");
-
-	if (generic || is_1421)
-		printf("  --pwr2 <0|1>           Set OUT2 power level: normal(0) or low(1)%s\n",
-		       generic ? " (LBE-1421/1423 only)" : "");
-
-	if (generic || is_mini)
-		printf("  --drive <8|16|24|32>   Set OUT1 drive strength in mA%s\n",
-		       generic ? " (Mini only)" : "");
-
-	printf("  --blink                Blink output LED(s) for 3 seconds\n");
-	printf("  --status               Display current device status\n");
-
-	if (generic || is_mini || is_1421) {
-		printf("  --monitor              Live GPS display (UTC, lat/lon, altitude, CNR bars)%s\n",
-		       generic ? " (Mini: UBX; 1421/1423: NMEA via CDC)" : "");
+	int code = lbe_error_exit_code(rc);
+	if (code == LBE_EXIT_OK && c->check && !locked) code = LBE_EXIT_NOT_LOCKED;
+	if (code == LBE_EXIT_OK && c->watch) {
+		code = watch(c, &dev);
+	} else if (code == LBE_EXIT_OK && c->monitor) {
+		rc = lbe_monitor(dev, &c->monitor_opts);
+		if (rc < 0) code = print_error(c, rc);
 	}
-	if (generic || is_1421) {
-		printf("  --port <name>          CDC port for --monitor (e.g. COM12 or /dev/ttyACM0)%s\n",
-		       generic ? " (LBE-1421/1423)" : "");
-	}
-	if (generic || is_mini) {
-		printf("  --gps-info             Print u-blox GPS module SW/HW version (UBX-MON-VER)%s\n",
-		       generic ? " (Mini only)" : "");
-	}
+	lbe_close_device(dev);
+	return code;
 }
 
 int main(int argc, char *argv[]) {
-	struct lbe_device *dev;
-	struct lbe_status status;
-	enum lbe_model model;
-	int changed = 0;
-	unsigned long max_freq = LBE_1421_MAX_FREQ;
-	uint16_t preferred_pid = 0;
-	int help_requested = 0;
+	static struct cli c;
+	int rc = parse_args(argc, argv, &c);
 
-	printf("lbe-142x v1.2 20 Apr 2026 Leo Bodnar LBE-142x / LBE-Mini GPS clock source config\n");
-
-	/* Pre-scan for --pid and --help so device-open can filter the
-	 * enumeration and --help works without a device attached. */
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-			help_requested = 1;
-		} else if (strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
-			preferred_pid = (uint16_t)strtoul(argv[i + 1], NULL, 0);
-		}
+	if (!c.json)
+		printf("lbe-142x v" LBE_VERSION " Leo Bodnar LBE-142x / LBE-Mini GPS clock source config\n");
+	if (rc < 0) {
+		fflush(stdout);
+		return print_error(&c, rc);
 	}
-
-	dev = lbe_open_device(preferred_pid);
-
-	if (help_requested) {
-		/* If a device is attached, show the help tailored to it. Else
-		 * show the generic help covering every supported model. */
-		print_usage(dev ? (int)lbe_get_model(dev) : MODEL_GENERIC);
-		if (dev) lbe_close_device(dev);
-		return 0;
+	if (c.version) return LBE_EXIT_OK;
+	if (c.help) {
+		print_usage();
+		return LBE_EXIT_OK;
 	}
+	if (c.list)   return list_devices(&c);
+	if (c.doctor) return lbe_doctor(&c.sel, c.json);
 
-	if (!dev) {
-		fprintf(stderr, "\n");
-		print_usage(MODEL_GENERIC);
-		return 1;
+	if (!c.settings.has && !c.backup && !c.blink && !c.gps_info && !c.rawdump &&
+	    !c.status && !c.check && !c.watch && !c.monitor) {
+		if (c.json || argc > 1)
+			return print_error(&c, lbe_fail(LBE_E_PARAM, "nothing to do, see --help"));
+		print_usage();
+		return LBE_EXIT_USAGE;
 	}
-
-	model = lbe_get_model(dev);
-
-	if (argc == 1) {
-		print_usage(model);
-		lbe_close_device(dev);
-		return 1;
-	}
-
-	printf("Connected to LBE-%s\n",
-	       model == LBE_1420 ? "1420" :
-	       model == LBE_MINI ? "Mini" : "1421 dual output");
-
-	if (model == LBE_1420) {
-		max_freq = LBE_1420_MAX_FREQ;
-	} else if (model == LBE_MINI) {
-		max_freq = LBE_MINI_MAX_FREQ;
-	}
-
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "--f1") == 0 || strcmp(argv[i], "--f2") == 0 || 
-			strcmp(argv[i], "--f1t") == 0 || strcmp(argv[i], "--f2t") == 0) {
-			if (i + 1 < argc) {
-				int out_no = (argv[i][3] == '1') ? 1 : 2;
-				int temp = (argv[i][4] == 't');
-				
-				if (out_no == 2 && (model == LBE_1420 || model == LBE_MINI)) {
-					fprintf(stderr, "This model does not support output 2\n");
-					continue;
-				}
-
-				unsigned long parsed = strtoul(argv[++i], NULL, 10);
-				uint32_t new_freq = parsed > UINT32_MAX ? 0 : (uint32_t)parsed;
-				if (new_freq >= 1 && new_freq <= max_freq) {
-					if (temp) {
-						if (lbe_set_frequency_temp(dev, out_no, new_freq) == 0) {
-							printf("  Setting OUT%d temporary frequency: %u Hz\n", out_no, new_freq);
-							changed = 1;
-						}
-					} else {
-						if (lbe_set_frequency(dev, out_no, new_freq) == 0) {
-							printf("  Setting OUT%d frequency and saving to flash: %u Hz\n", out_no, new_freq);
-							changed = 1;
-						}
-					}
-				} else {
-					fprintf(stderr, "Invalid frequency: %u (range: 1-%lu Hz)\n", new_freq, max_freq);
-				}
-			}
-		} else if (strcmp(argv[i], "--out") == 0) {
-			if (i + 1 < argc) {
-				int enable = atoi(argv[++i]);
-				if (enable == 0 || enable == 1) {
-					if (lbe_set_outputs_enable(dev, enable) == 0) {
-						printf("  Set output(s) to %s\n", enable ? "enabled" : "disabled");
-						changed = 1;
-					}
-				} else {
-					fprintf(stderr, "Invalid output state: %d\n", enable);
-				}
-			}
-		} else if (strcmp(argv[i], "--pll") == 0) {
-			if (i + 1 < argc) {
-				int fll_mode = atoi(argv[++i]);
-				if (fll_mode == 0 || fll_mode == 1) {
-					if (lbe_set_pll_mode(dev, fll_mode) == 0) {
-						printf("  Set %s mode\n", fll_mode ? "FLL" : "PLL");
-						changed = 1;
-					}
-				} else {
-					fprintf(stderr, "Invalid PLL/FLL mode: %d\n", fll_mode);
-				}
-			}
-		} else if (strcmp(argv[i], "--pps") == 0) {
-			if (model != LBE_1421_DUALOUT) {
-				fprintf(stderr, "1PPS on OUT1 control is only supported on LBE-1421\n");
-				continue;
-			}
-			if (i + 1 < argc) {
-				int enable = atoi(argv[++i]);
-				if (enable == 0 || enable == 1) {
-					if (lbe_set_1pps(dev, enable) == 0) {
-						printf("  Set 1PPS on OUT1 to %s\n", enable ? "enabled" : "disabled");
-						changed = 1;
-					}
-				} else {
-					fprintf(stderr, "Invalid 1PPS state: %d\n", enable);
-				}
-			}
-		} else if (strcmp(argv[i], "--pwr1") == 0 || strcmp(argv[i], "--pwr2") == 0) {
-			int out_no = argv[i][5] - '0';
-			if (out_no == 2 && (model == LBE_1420 || model == LBE_MINI)) {
-				fprintf(stderr, "This model does not support output 2\n");
-				continue;
-			}
-			if (i + 1 < argc) {
-				int low_power = atoi(argv[++i]);
-				if (low_power == 0 || low_power == 1) {
-					if (lbe_set_power_level(dev, out_no, low_power) == 0) {
-						printf("  Set OUT%d power to %s\n", out_no, low_power ? "low" : "normal");
-						changed = 1;
-					}
-				} else {
-					fprintf(stderr, "Invalid power level: %d\n", low_power);
-				}
-			}
-		} else if (strcmp(argv[i], "--drive") == 0) {
-			if (i + 1 < argc) {
-				unsigned ma = (unsigned)strtoul(argv[++i], NULL, 10);
-				if (lbe_set_drive_ma(dev, ma) == 0) {
-					printf("  Set OUT1 drive strength to %u mA\n", ma);
-					changed = 1;
-				}
-			}
-		} else if (strcmp(argv[i], "--blink") == 0) {
-			if (lbe_blink_leds(dev) == 0) {
-				printf("  Blink LED(s)\n");
-				changed = 1;
-			}
-		} else if (strcmp(argv[i], "--status") == 0) {
-			if (lbe_get_device_status(dev, &status) == 0) {
-				printf("Device Status (0x%02X):\n", status.raw_status);
-				printf("  GPS Lock: %s\n", (status.raw_status & LBE_GPS_LOCK_BIT) ? "Yes" : "No");
-				printf("  PLL Lock: %s\n", status.pll_locked ? "Yes" : "No");
-				/* Antenna status is not decodable on the Mini feature
-				 * report -- the vendor UI does not expose it either. */
-				if (model != LBE_MINI) {
-					printf("  Antenna: %s\n", status.antenna_ok ? "OK" : "Short Circuit");
-				}
-				printf("  Output(s) Enabled: %s\n", status.outputs_enabled ? "Yes" : "No");
-				printf("  OUT1 Frequency: %u Hz\n", status.frequency1);
-				if (model == LBE_MINI) {
-					printf("  OUT1 Drive Strength: %umA\n", status.out1_drive_ma);
-					printf("  Signal loss count: %u\n", status.signal_loss_count);
-				} else {
-					printf("  OUT1 Power Level: %s\n", status.out1_power_low ? "Low" : "Normal");
-				}
-
-				if (model == LBE_1421_DUALOUT) {
-					printf("  OUT2 Frequency: %u Hz\n", status.frequency2);
-					printf("  OUT2 Power Level: %s\n", status.out2_power_low ? "Low" : "Normal");
-
-					printf("  1PPS on OUT1: %s\n", status.pps_enabled ? "Enabled" : "Disabled");
-				}
-				/* Mini has no FLL/PLL mode toggle. */
-				if (model != LBE_MINI) {
-					printf("  Mode: %s\n", status.fll_enabled ? "FLL" : "PLL");
-				}
-			}
-		} else if (strcmp(argv[i], "--monitor") == 0) {
-			lbe_monitor(dev);
-			changed = 1;
-		} else if (strcmp(argv[i], "--gps-info") == 0) {
-			lbe_gps_info(dev);
-			changed = 1;
-		} else if (strcmp(argv[i], "--rawdump") == 0) {
-			/* Hidden RE helper: --rawdump [ep] [ms]. Defaults ep=0x81,
-			 * duration=2000. Reads interrupt-IN and hex-dumps frames. */
-			uint8_t ep = 0x81;
-			int ms = 2000;
-			if (i + 1 < argc && argv[i+1][0] == '0') {
-				ep = (uint8_t)strtoul(argv[++i], NULL, 0);
-				if (i + 1 < argc) ms = atoi(argv[++i]);
-			}
-			lbe_rawdump(dev, ep, ms);
-			changed = 1;
-		} else if (strcmp(argv[i], "--port") == 0) {
-			/* Propagate to the monitor impl via env var so we don't
-			 * have to plumb a string through lbe_model_ops. */
-			if (i + 1 < argc) {
-				lbe_setenv("LBE_PORT", argv[++i]);
-			}
-		} else if (strcmp(argv[i], "--pid") == 0) {
-			i++;  /* consumed in the pre-scan above */
-		} else {
-			fprintf(stderr, "Unknown option: %s\n", argv[i]);
-			print_usage(model);
-		}
-	}
-
-	if (!changed) {
-		printf("No changes made\n");
-	}
-
-	lbe_close_device(dev);
-	return 0;
+	return run_device(&c);
 }

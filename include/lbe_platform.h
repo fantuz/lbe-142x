@@ -22,7 +22,12 @@ uint32_t lbe_millis(void);
  * and non-empty, 0 otherwise. */
 int  lbe_getenv(const char *name, char *out, size_t n);
 
-void lbe_setenv(const char *name, const char *value);
+/* Current UTC time as "2026-12-24T10:00:00Z". */
+void lbe_utc_now(char *out, size_t n);
+
+/* Write a file so that `path` holds either its old or the complete new
+ * content. Returns LBE_OK or LBE_E_FILE. */
+int  lbe_write_file(const char *path, const char *data, size_t len);
 
 /* Enable ANSI escapes in the current console (no-op where unneeded). */
 void lbe_enable_vt(void);

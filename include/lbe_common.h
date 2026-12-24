@@ -45,16 +45,18 @@
  * SKEW, BW) instead of a raw frequency. LBE_MINI_SET_DRIVE collides with
  * LBE_1420_SET_F1_TEMP; on Mini the payload is a 2-bit output-drive forward
  * index (0=8 mA, 1=16 mA, 2=24 mA, 3=32 mA factory default). Readback in
- * the feature report at f[1] uses the same encoding; see
- * docs/reverse/LBE-Mini-config-v1.10.md for the USBPcap evidence. */
+ * the feature report at f[1] uses the same encoding; see docs/protocol.md. */
 #define LBE_MINI_SET_DRIVE   0x03
 #define LBE_MINI_SET_PLL     0x04
 #define LBE_MINI_UBX_WRAP    0x08
 #define LBE_MINI_NAV_STREAM  0x0A
 
-/* Max supported frequency in Hz */
-#define LBE_1420_MAX_FREQ 1600000000UL
-#define LBE_1421_MAX_FREQ 1400000000UL
-#define LBE_MINI_MAX_FREQ 810000000UL
+/* Frequency range in Hz. The Mini's lower end is what the largest dividers
+ * of its Si5328 still reach. */
+#define LBE_142X_MIN_FREQ 1u
+#define LBE_1420_MAX_FREQ 1600000000u
+#define LBE_1421_MAX_FREQ 1400000000u
+#define LBE_MINI_MIN_FREQ 450u
+#define LBE_MINI_MAX_FREQ 810000000u
 
 #endif // LBE_COMMON_H
