@@ -1,85 +1,173 @@
 name: Build Windows & GNU/Linux
+
 on:
- push:
-   branches: [ main ]
-   tags:
-     - 'v*'
- pull_request:
-   branches: [ main ]
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the version in CMakeLists.txt as a release (main only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
- build-windows:
-   runs-on: windows-latest
-   steps:
-   - uses: actions/checkout@v4
-   
-   - name: Set up MSVC
-     uses: microsoft/setup-msbuild@v2
-     
-   - name: Set up CMake
-     uses: lukka/get-cmake@latest
+  linux:
+    name: Linux ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runner, so that the packages run on older systems.
+          - {name: x86_64, os: ubuntu-22.04, package: true}
+          - {name: arm64, os: ubuntu-22.04-arm, package: true}
+          - {name: "24.04, clang", os: ubuntu-24.04, options: "-DCMAKE_C_COMPILER=clang"}
+          - {name: "24.04, sanitizers", os: ubuntu-24.04, options: "-DLBE_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          cmake -B build ${{ matrix.options }}
+          cmake --build build -j4
+      - name: Test against simulated clocks
+        run: ctest --test-dir build -j8 --output-on-failure
+      - name: Package
+        if: matrix.package
+        run: cd build && cpack && ls -l lbe-142x*
+      - name: Install the package and run it
+        if: matrix.package
+        run: |
+          set -ex
+          sudo apt-get install -y ./build/lbe-142x_*.deb
+          lbe-142x --version
+          test -f /usr/lib/udev/rules.d/70-lbe-142x.rules
+          # No clock is attached to the runner.
+          lbe-142x --list --json | jq -e '.devices == []'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.package
+        with:
+          name: package-linux-${{ matrix.name }}
+          path: |
+            build/lbe-142x*.tar.gz
+            build/lbe-142x*.deb
+          if-no-files-found: error
 
-   - name: Configure CMake
-     run: cmake -B ${{github.workspace}}/build -G "Visual Studio 17 2022" -A x64
-     
-   - name: Build
-     run: cmake --build ${{github.workspace}}/build --config Release
+  windows-msvc:
+    name: Windows MSVC
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: |
+          cmake -B build -A x64
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release
+      - name: Test against simulated clocks
+        run: ctest --test-dir build -C Release -j8 --output-on-failure
+      - name: Package and run it from the archive
+        run: |
+          cd build
+          cpack -C Release
+          if ($LASTEXITCODE) { exit 1 }
+          Expand-Archive (Get-Item lbe-142x-*.zip) unpacked
+          $exe = (Get-ChildItem -Recurse unpacked -Filter lbe-142x.exe).FullName
+          & $exe --version
+          if ($LASTEXITCODE) { exit 1 }
+          # No clock is attached to the runner: exit code 1 and an empty list.
+          $list = & $exe --list --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 1 -or $list.devices.Count -ne 0) { exit 1 }
+          exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-windows-x86_64
+          path: build/lbe-142x*.zip
+          if-no-files-found: error
 
-   - name: Get version
-     id: get_version
-     run: |
-       if ("${{ github.ref_type }}" -eq "tag") {
-         $VERSION="${{ github.ref_name }}"
-         $VERSION=$VERSION.Replace(".", "_")
-         echo "version=$VERSION" >> $env:GITHUB_OUTPUT
-       } else {
-         echo "version=dev" >> $env:GITHUB_OUTPUT
-       }
-     shell: pwsh
-     
-   - name: Upload artifact
-     uses: actions/upload-artifact@v4
-     with:
-       name: lbe-142x_${{ steps.get_version.outputs.version }}-windows
-       path: |
-         ${{github.workspace}}/build/bin/Release/lbe-142x.exe
-         ${{github.workspace}}/build/bin/Release/libusb-1.0.dll
+  windows-mingw:
+    name: Windows MinGW64
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-libusb
+            mingw-w64-x86_64-python
+      - name: Build
+        run: |
+          cmake -B build -G Ninja
+          cmake --build build
+      - name: Test against simulated clocks
+        run: ctest --test-dir build -j8 --output-on-failure
 
- build-linux:
-   strategy:
-     matrix:
-       os: [ubuntu-22.04, ubuntu-24.04]
-   runs-on: ${{ matrix.os }}
-   steps:
-   - uses: actions/checkout@v4
-   
-   - name: Set up CMake
-     uses: lukka/get-cmake@latest
-     
-   - name: Install dependencies
-     run: |
-       sudo apt-get update
-       sudo apt-get install -y libudev-dev
-       
-   - name: Configure CMake
-     run: cmake -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=Release
-     
-   - name: Build
-     run: cmake --build ${{github.workspace}}/build
+  gate:
+    name: CI gate
+    if: always()
+    needs: [linux, windows-msvc, windows-mingw]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job must have passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: echo "$RESULTS" | jq -e 'all(.[]; .result == "success")'
 
-   - name: Get version
-     id: get_version
-     run: |
-       if [[ "${{ github.ref_type }}" == "tag" ]]; then
-         VERSION="${{ github.ref_name }}"
-         VERSION="${VERSION//./\_}"
-         echo "version=$VERSION" >> $GITHUB_OUTPUT
-       else
-         echo "version=dev" >> $GITHUB_OUTPUT
-       fi
-     shell: bash
-
-   - name: Upload artifact
-     uses: actions/upload-artifact@v4
-     with:
-       name: lbe-142x_${{ steps.get_version.outputs.version }}-${{ matrix.os }}
-       path: ${{github.workspace}}/build/bin/lbe-142x
+  publish:
+    name: Publish release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: release
+      - name: Publish once every file is uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^project(lbe-142x VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
+          notes="docs/releases/v$version.md"
+          test -n "$version" && test -f "$notes"
+          # Two archives, two .deb packages and one .zip, all of this version.
+          test "$(ls release | wc -l)" = 5
+          test "$(ls release | grep -cF "$version")" = 5
+          (cd release && sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS .)
+          # Fails if the version was published before.
+          gh release create "v$version" --target "$GITHUB_SHA" --draft \
+            --title "lbe-142x v$version" --notes-file "$notes" release/*
+          gh release edit "v$version" --draft=false --latest

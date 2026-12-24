@@ -5,6 +5,8 @@
 #ifdef __linux__
 
 #include "lbe_transport.h"
+#include "lbe_error.h"
+#include "lbe_linux.h"
 
 #include <linux/hidraw.h>
 #include <sys/ioctl.h>
@@ -27,7 +29,8 @@
  * race with the kernel HID stack / device firmware finishing their
  * post-enumerate handshake and return -EPIPE (USB control-pipe STALL),
  * -EAGAIN, or -EBUSY. The Windows transport already handles this via
- * ctrl_transfer_retry(); mirror the same 3-try / 20 ms backoff here. */
+ * ctrl_transfer_retry(); mirror the same 3-try / 20 ms backoff here.
+ * Repeating a command is safe: each one sets an absolute value. */
 #define LBE_CTRL_RETRY_MAX      3
 #define LBE_CTRL_RETRY_SLEEP_US 20000
 
@@ -40,7 +43,7 @@ static int ioctl_retry(int fd, unsigned long req, void *arg) {
 		    && errno != EINTR) break;
 		/* Skip the backoff on the last iteration: it would be wasted
 		 * wall-clock, and if usleep got interrupted by a signal it
-		 * would clobber errno before the caller's perror sees it. */
+		 * would clobber errno before the caller's strerror sees it. */
 		if (attempt + 1 < LBE_CTRL_RETRY_MAX)
 			usleep(LBE_CTRL_RETRY_SLEEP_US);
 	}
@@ -51,90 +54,130 @@ struct lbe_transport {
 	int fd;
 };
 
-static int probe_hidraw(const char *path, uint16_t vid, const uint16_t *pids,
-                        uint16_t *out_pid) {
-	int fd = open(path, O_RDWR);
-	if (fd < 0) return -1;
+/* First line of a small sysfs file, "" if it cannot be read. */
+static void read_attr(const char *path, char *out, size_t n) {
+	out[0] = '\0';
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	if (!fgets(out, (int)n, f)) out[0] = '\0';
+	fclose(f);
+	out[strcspn(out, "\r\n")] = '\0';
+}
 
-	struct hidraw_devinfo info;
-	if (ioctl(fd, HIDIOCGRAWINFO, &info) < 0 || info.vendor != vid) {
-		close(fd);
-		return -1;
-	}
-	for (const uint16_t *p = pids; *p; p++) {
-		if (info.product == *p) {
-			if (out_pid) *out_pid = (uint16_t)info.product;
-			return fd;
+/* USB strings end up on terminals and in JSON: printable ASCII only. */
+static void copy_clean(char *out, size_t n, const char *s) {
+	size_t i = 0;
+	for (; s[i] && s[i] != '\n' && i + 1 < n; i++)
+		out[i] = (s[i] >= 0x20 && s[i] < 0x7F) ? s[i] : '?';
+	out[i] = '\0';
+}
+
+/* Read HID_ID / HID_NAME / HID_UNIQ from the uevent file of a hidraw node.
+ * Returns 0 if it is a USB device of `vid` with a PID from the list. */
+static int read_uevent(const char *path, uint16_t vid, const uint16_t *pids,
+                       struct lbe_usb_info *info) {
+	FILE *f = fopen(path, "r");
+	if (!f) return -1;
+	char line[256];
+	unsigned bus = 0, v = 0, p = 0;
+	while (fgets(line, sizeof line, f)) {
+		if (strncmp(line, "HID_ID=", 7) == 0) {
+			if (sscanf(line + 7, "%x:%x:%x", &bus, &v, &p) != 3) v = 0;
+		} else if (strncmp(line, "HID_NAME=", 9) == 0) {
+			copy_clean(info->product, sizeof info->product, line + 9);
+		} else if (strncmp(line, "HID_UNIQ=", 9) == 0) {
+			copy_clean(info->serial, sizeof info->serial, line + 9);
 		}
 	}
-	close(fd);
+	fclose(f);
+	if (bus != 0x0003 || v != vid) return -1;
+	for (; *pids; pids++) {
+		if (p == *pids) { info->pid = *pids; return 0; }
+	}
 	return -1;
 }
 
-static const char *pid_to_name(uint16_t pid) {
-	switch (pid) {
-	case 0x2443: return "LBE-1420";
-	case 0x2444: return "LBE-1421";
-	case 0x226f: return "LBE-1423";
-	case 0x2211: return "LBE-Mini";
-	default:     return "LBE-???";
+static int by_path(const void *a, const void *b) {
+	const struct lbe_usb_info *x = a, *y = b;
+	size_t lx = strlen(x->path), ly = strlen(y->path);
+	if (lx != ly) return lx < ly ? -1 : 1;  /* hidraw2 before hidraw10 */
+	return strcmp(x->path, y->path);
+}
+
+/* Identify devices from sysfs, so that no foreign hidraw node is opened and
+ * a clock without permissions is still found. The roots are parameters for
+ * the tests. */
+int lbe_linux_scan(const char *sys, const char *dev, uint16_t vid,
+                   const uint16_t *pids, struct lbe_usb_info *out, int max) {
+	char path[PATH_MAX];
+	snprintf(path, sizeof path, "%s/class/hidraw", sys);
+	DIR *dir = opendir(path);
+	if (!dir) return 0;  /* no hidraw device at all */
+
+	int n = 0;
+	struct dirent *ent;
+	while (n < max && (ent = readdir(dir)) != NULL) {
+		if (strncmp(ent->d_name, "hidraw", 6) != 0) continue;
+		struct lbe_usb_info info;
+		memset(&info, 0, sizeof info);
+		snprintf(path, sizeof path, "%s/class/hidraw/%s/device/uevent",
+		         sys, ent->d_name);
+		if (read_uevent(path, vid, pids, &info) < 0) continue;
+
+		/* device -> HID device; above it the interface, then the USB
+		 * device with its descriptors. */
+		char bcd[16];
+		snprintf(path, sizeof path, "%s/class/hidraw/%s/device/../../bcdDevice",
+		         sys, ent->d_name);
+		read_attr(path, bcd, sizeof bcd);
+		info.bcd_device = (uint16_t)strtoul(bcd, NULL, 16);
+
+		if (snprintf(info.path, sizeof info.path, "%s/%s", dev,
+		             ent->d_name) >= (int)sizeof info.path) continue;
+		info.accessible = access(info.path, R_OK | W_OK) == 0;
+		out[n++] = info;
 	}
+	closedir(dir);
+	qsort(out, (size_t)n, sizeof *out, by_path);
+	return n;
+}
+
+int lbe_transport_list(uint16_t vid, const uint16_t *pids,
+                       struct lbe_usb_info *out, int max) {
+	return lbe_linux_scan("/sys", "/dev", vid, pids, out, max);
 }
 
 struct lbe_transport *lbe_transport_open(uint16_t vid,
-                                          const uint16_t *pids,
-                                          uint16_t preferred_pid,
-                                          uint16_t *out_pid) {
-	DIR *dir = opendir("/dev");
-	if (!dir) { perror("opendir /dev"); return NULL; }
-
-	/* If preferred_pid is set, limit the probe to that single PID. */
-	uint16_t single[2] = {preferred_pid, 0};
-	const uint16_t *probe_pids = preferred_pid ? single : pids;
-
-	struct dirent *ent;
-	char path[PATH_MAX];
-	int matches[8];
-	uint16_t match_pids[8];
-	int match_count = 0;
-	while ((ent = readdir(dir)) != NULL && match_count < 8) {
-		if (strncmp(ent->d_name, "hidraw", 6) != 0) continue;
-		snprintf(path, sizeof path, "/dev/%s", ent->d_name);
-		uint16_t pid = 0;
-		int fd = probe_hidraw(path, vid, probe_pids, &pid);
-		if (fd < 0) continue;
-		matches[match_count] = fd;
-		match_pids[match_count] = pid;
-		match_count++;
-	}
-	closedir(dir);
-
-	if (match_count == 0) {
-		if (preferred_pid)
-			fprintf(stderr, "No device with VID %04x PID %04x found\n",
-			        vid, preferred_pid);
+                                          const struct lbe_usb_info *info,
+                                          int *err) {
+	int fd = open(info->path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		if (errno == EACCES || errno == EPERM)
+			*err = lbe_fail(LBE_E_ACCESS, "no permission to open %s. Install "
+			        "contrib/70-lbe-142x.rules into /etc/udev/rules.d and "
+			        "replug the device (see README, GNU/Linux permissions)", info->path);
 		else
-			fprintf(stderr, "LBE device not found\n");
-		return NULL;
-	}
-	if (match_count > 1 && !preferred_pid) {
-		fprintf(stderr, "Multiple LBE devices found -- select one with --pid 0xNNNN:\n");
-		for (int k = 0; k < match_count; k++) {
-			fprintf(stderr, "  %s  (PID 0x%04x)\n",
-			        pid_to_name(match_pids[k]), match_pids[k]);
-			close(matches[k]);
-		}
+			*err = lbe_fail(LBE_E_IO, "open %s: %s", info->path, strerror(errno));
 		return NULL;
 	}
 
-	/* Keep the first match, close any siblings (there won't be any when
-	 * preferred_pid filtered the list to one). */
-	for (int k = 1; k < match_count; k++) close(matches[k]);
+	/* hidraw numbers are reused: make sure this is still the same model. */
+	struct hidraw_devinfo raw;
+	if (ioctl(fd, HIDIOCGRAWINFO, &raw) < 0 ||
+	    (uint16_t)raw.vendor != vid || (uint16_t)raw.product != info->pid) {
+		close(fd);
+		*err = lbe_fail(LBE_E_NOT_FOUND, "%s is no longer the selected device",
+		                info->path);
+		return NULL;
+	}
 
 	struct lbe_transport *t = calloc(1, sizeof *t);
-	if (!t) { close(matches[0]); return NULL; }
-	t->fd = matches[0];
-	if (out_pid) *out_pid = match_pids[0];
+	if (!t) {
+		close(fd);
+		*err = lbe_fail(LBE_E_IO, "out of memory");
+		return NULL;
+	}
+	t->fd = fd;
 	return t;
 }
 
@@ -157,50 +200,33 @@ int lbe_transport_feat_set(struct lbe_transport *t, uint8_t report_id,
 	if (report_id == 0) {
 		buf[0] = 0;
 		memcpy(&buf[1], data, LBE_REPORT_SIZE);
-		if (ioctl_retry(t->fd, HIDIOCSFEATURE(LBE_REPORT_SIZE + 1), buf) < 0) {
-			perror("HIDIOCSFEATURE");
-			return -1;
-		}
+		if (ioctl_retry(t->fd, HIDIOCSFEATURE(LBE_REPORT_SIZE + 1), buf) < 0)
+			return lbe_fail(LBE_E_IO, "sending command 0x%02X failed: %s",
+			                data[0], strerror(errno));
 	} else {
 		memcpy(buf, data, LBE_REPORT_SIZE);
 		buf[0] = report_id; /* kernel derives wValue from buf[0] */
-		if (ioctl_retry(t->fd, HIDIOCSFEATURE(LBE_REPORT_SIZE), buf) < 0) {
-			perror("HIDIOCSFEATURE");
-			return -1;
-		}
-	}
-	return 0;
-}
-
-static int feat_get_impl(struct lbe_transport *t, uint8_t report_id,
-                         uint8_t *data, int verbose) {
-	uint8_t buf[LBE_REPORT_SIZE + 1] = {0};
-	if (report_id == 0) {
-		buf[0] = 0;
-		if (ioctl_retry(t->fd, HIDIOCGFEATURE(LBE_REPORT_SIZE + 1), buf) < 0) {
-			if (verbose) perror("HIDIOCGFEATURE");
-			return -1;
-		}
-		memcpy(data, &buf[1], LBE_REPORT_SIZE);
-	} else {
-		buf[0] = report_id;
-		if (ioctl_retry(t->fd, HIDIOCGFEATURE(LBE_REPORT_SIZE), buf) < 0) {
-			if (verbose) perror("HIDIOCGFEATURE");
-			return -1;
-		}
-		memcpy(data, buf, LBE_REPORT_SIZE);
+		if (ioctl_retry(t->fd, HIDIOCSFEATURE(LBE_REPORT_SIZE), buf) < 0)
+			return lbe_fail(LBE_E_IO, "sending command 0x%02X failed: %s",
+			                data[0], strerror(errno));
 	}
 	return 0;
 }
 
 int lbe_transport_feat_get(struct lbe_transport *t, uint8_t report_id,
                             uint8_t *data) {
-	return feat_get_impl(t, report_id, data, 1);
-}
-
-int lbe_transport_feat_get_quiet(struct lbe_transport *t, uint8_t report_id,
-                                  uint8_t *data) {
-	return feat_get_impl(t, report_id, data, 0);
+	uint8_t buf[LBE_REPORT_SIZE + 1] = {0};
+	size_t len = report_id ? LBE_REPORT_SIZE : LBE_REPORT_SIZE + 1;
+	buf[0] = report_id;
+	int got = ioctl_retry(t->fd, HIDIOCGFEATURE(len), buf);
+	if (got < 0)
+		return lbe_fail(LBE_E_IO, "reading the settings failed: %s",
+		                strerror(errno));
+	if (got < LBE_REPORT_MIN)
+		return lbe_fail(LBE_E_IO, "the device sent a short settings report "
+		                "(%d bytes)", got);
+	memcpy(data, report_id ? buf : &buf[1], LBE_REPORT_SIZE);
+	return 0;
 }
 
 int lbe_transport_claim(struct lbe_transport *t) { (void)t; return 0; }
@@ -216,10 +242,15 @@ int lbe_transport_read_input(struct lbe_transport *t, uint8_t ep,
 	FD_ZERO(&rfds);
 	FD_SET(t->fd, &rfds);
 	int rc = select(t->fd + 1, &rfds, NULL, NULL, &tv);
-	if (rc < 0) return -1;
+	if (rc < 0)
+		return errno == EINTR ? 0 :
+		       lbe_fail(LBE_E_IO, "waiting for data failed: %s", strerror(errno));
 	if (rc == 0) return 0;
 	ssize_t got = read(t->fd, buf, len);
-	return got < 0 ? -1 : (int)got;
+	if (got < 0)
+		return lbe_fail(LBE_E_IO, "reading from the device failed: %s",
+		                strerror(errno));
+	return (int)got;
 }
 
 #endif

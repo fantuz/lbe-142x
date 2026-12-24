@@ -11,6 +11,7 @@
  * the Mini, or from NMEA GGA/RMC on the 1421/1423. */
 struct gnss_pvt {
 	int      valid;
+	int      has_pos;     /* lat/lon/height come from a current fix */
 	uint16_t year;
 	uint8_t  month, day, hour, min, sec;
 	uint8_t  fix_type;    /* 0=no fix, 2=2D, 3=3D (same as UBX codes) */
@@ -44,6 +45,10 @@ char gnss_letter(uint8_t gnss_id);
 void gnss_draw(const char *title,
                const struct gnss_pvt *pvt,
                const struct gnss_svinfo *sv,
-               int frac_ms);
+               int frac_ms, int hide_position);
+
+/* The same data as one line of JSON on stdout. */
+void gnss_json(const struct gnss_pvt *pvt, const struct gnss_svinfo *sv,
+               int hide_position);
 
 #endif

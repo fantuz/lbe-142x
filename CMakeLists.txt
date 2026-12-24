@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(lbe-142x C)
+project(lbe-142x VERSION 1.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED True)
@@ -29,38 +29,36 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
-include_directories(${PROJECT_SOURCE_DIR}/include)
+if(APPLE OR NOT (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    message(FATAL_ERROR "lbe-142x supports GNU/Linux and Windows only")
+endif()
 
-# Source files
-set(SOURCES
-    src/main.c
+option(LBE_BUILD_TESTS "Build the tests, which need no device (ctest)" ON)
+option(LBE_SANITIZE "Build with address and undefined behaviour sanitizers" OFF)
+
+# Everything except the USB transport, which the tests replace.
+set(CORE_SOURCES
+    src/gnss_view.c
     src/lbe_device.c
+    src/lbe_doctor.c
+    src/lbe_error.c
+    src/lbe_json.c
     src/lbe_platform.c
+    src/lbe_report.c
+    src/lbe_settings.c
     src/model_1420.c
     src/model_1421.c
     src/model_mini.c
-    src/gnss_view.c
     src/nmea.c
+    src/nmea_monitor.c
+    src/si5328.c
 )
 if(WIN32)
-    list(APPEND SOURCES src/lbe_transport_windows.c src/lbe_serial_windows.c)
+    list(APPEND CORE_SOURCES src/lbe_serial_windows.c)
+    set(TRANSPORT_SOURCE src/lbe_transport_windows.c)
 else()
-    list(APPEND SOURCES src/lbe_transport_linux.c src/lbe_serial_linux.c)
-endif()
-
-set(HEADERS
-    include/lbe_common.h
-    include/lbe_device.h
-    include/lbe_transport.h
-    include/lbe_model.h
-    include/lbe_platform.h
-    include/gnss_view.h
-    include/nmea.h
-    include/lbe_serial.h
-)
-
-if(NOT MSVC)
-    set(CMAKE_EXE_LINKER_FLAGS "-s")
+    list(APPEND CORE_SOURCES src/lbe_serial_linux.c)
+    set(TRANSPORT_SOURCE src/lbe_transport_linux.c)
 endif()
 
 # libusb resolution on Windows — no pkg-config.
@@ -77,6 +75,8 @@ endif()
 # mingw-w64-x86_64-libusb at mingw64/{include,lib,bin}).
 if(WIN32)
     set(LIBUSB_VERSION "1.0.29" CACHE STRING "libusb version to download for MSVC")
+    set(LIBUSB_SHA256 "964a38152ca9a104cd00ec8d2f0617b89cd814f9b635e29763c68563d951521d"
+        CACHE STRING "SHA-256 of the libusb .7z; change it together with LIBUSB_VERSION")
 
     if(LIBUSB_INCLUDE_DIR AND LIBUSB_LIBRARY AND LIBUSB_DLL
        AND EXISTS "${LIBUSB_LIBRARY}" AND EXISTS "${LIBUSB_DLL}")
@@ -91,7 +91,7 @@ if(WIN32)
         set(LIBUSB_DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/_deps/libusb-${LIBUSB_VERSION}")
         set(LIBUSB_ARCHIVE_FILE "${LIBUSB_DOWNLOAD_DIR}/libusb-${LIBUSB_VERSION}.7z")
 
-        if(NOT EXISTS "${LIBUSB_DOWNLOAD_DIR}/include/libusb-1.0/libusb.h")
+        if(NOT EXISTS "${LIBUSB_DOWNLOAD_DIR}/include/libusb.h")
             file(MAKE_DIRECTORY "${LIBUSB_DOWNLOAD_DIR}")
             if(NOT EXISTS "${LIBUSB_ARCHIVE_FILE}")
                 message(STATUS "Downloading libusb-${LIBUSB_VERSION}.7z")
@@ -99,6 +99,7 @@ if(WIN32)
                     "https://github.com/libusb/libusb/releases/download/v${LIBUSB_VERSION}/libusb-${LIBUSB_VERSION}.7z"
                     "${LIBUSB_ARCHIVE_FILE}"
                     SHOW_PROGRESS
+                    EXPECTED_HASH SHA256=${LIBUSB_SHA256}
                     STATUS _dl_status)
                 list(GET _dl_status 0 _dl_rc)
                 if(NOT _dl_rc EQUAL 0)
@@ -178,11 +179,45 @@ if(WIN32)
     message(STATUS "LIBUSB_DLL:         ${LIBUSB_DLL}")
 endif()
 
-add_executable(${PROJECT_NAME} ${SOURCES} ${HEADERS})
+function(lbe_target_options target)
+    target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_compile_definitions(${target} PRIVATE LBE_VERSION="${PROJECT_VERSION}")
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /WX)
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wno-pedantic -Werror)
+        # POSIX and BSD functions, which plain -std=c99 hides.
+        target_compile_definitions(${target} PRIVATE _DEFAULT_SOURCE)
+    endif()
+    if(LBE_SANITIZE)
+        target_compile_options(${target} PRIVATE -g -fsanitize=address,undefined
+                               -fno-sanitize-recover=all)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+add_library(lbe_core STATIC ${CORE_SOURCES})
+lbe_target_options(lbe_core)
+
+add_executable(${PROJECT_NAME} src/main.c ${TRANSPORT_SOURCE})
+lbe_target_options(${PROJECT_NAME})
+target_link_libraries(${PROJECT_NAME} PRIVATE lbe_core)
+if(NOT MSVC AND NOT LBE_SANITIZE)
+    target_link_options(${PROJECT_NAME} PRIVATE -s)
+endif()
 
 if(WIN32)
     target_include_directories(${PROJECT_NAME} PRIVATE "${LIBUSB_INCLUDE_DIR}")
-    target_link_libraries(${PROJECT_NAME} "${LIBUSB_LIBRARY}")
+    target_link_libraries(${PROJECT_NAME} PRIVATE "${LIBUSB_LIBRARY}")
+    if(MINGW)
+        # Statically link libgcc (and winpthread if it ever gets pulled in).
+        # libusb stays as a dynamic dependency via its import library.
+        target_link_options(${PROJECT_NAME} PRIVATE
+            -static-libgcc
+            -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive
+            -Wl,-Bdynamic)
+    endif()
 
     # Copy libusb-1.0.dll next to the produced executable.
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
@@ -190,35 +225,42 @@ if(WIN32)
             "${LIBUSB_DLL}"
             "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
         COMMENT "Copying libusb-1.0.dll next to ${PROJECT_NAME}")
-elseif(UNIX AND NOT APPLE)
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(LIBUDEV REQUIRED libudev)
-    if(NOT LIBUDEV_FOUND)
-        message(FATAL_ERROR "libudev not found. sudo apt install libudev-dev")
-    endif()
-    target_link_libraries(${PROJECT_NAME} udev)
 endif()
 
-# Compiler flags
-if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /WX)
-else()
-    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wno-pedantic -Werror)
-    # MinGW: statically link libgcc (and winpthread if it ever gets pulled
-    # in). libusb stays as a dynamic dependency via its import library.
-    if(MINGW)
-        target_link_options(${PROJECT_NAME} PRIVATE
-            -static-libgcc
-            -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive
-            -Wl,-Bdynamic)
-    endif()
+if(LBE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif()
 
-# Installation
-install(TARGETS ${PROJECT_NAME} DESTINATION bin)
+# Installation and packages (cpack)
+set(CPACK_PACKAGE_NAME "${PROJECT_NAME}")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "Configure and monitor Leo Bodnar LBE-1420, 1421, 1423 and Mini GPS clocks")
+set(CPACK_PACKAGE_CONTACT "fantuz <fantuz@users.noreply.github.com>")
+set(CPACK_RESOURCE_FILE_LICENSE "${PROJECT_SOURCE_DIR}/LICENSE")
+string(TOLOWER "${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}" _platform)
+set(CPACK_PACKAGE_FILE_NAME "${PROJECT_NAME}-${PROJECT_VERSION}-${_platform}")
+
 if(WIN32)
-    install(FILES "${LIBUSB_DLL}" DESTINATION bin)
+    install(TARGETS ${PROJECT_NAME} DESTINATION .)
+    install(FILES "${LIBUSB_DLL}" README.md LICENSE THIRD-PARTY.md DESTINATION .)
+    install(FILES docs/protocol.md DESTINATION docs)
+    install(FILES licenses/LGPL-2.1.txt DESTINATION licenses)
+    set(CPACK_GENERATOR ZIP)
+else()
+    include(GNUInstallDirs)
+    install(TARGETS ${PROJECT_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES README.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+    install(FILES docs/protocol.md DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs)
+    install(FILES contrib/70-lbe-142x.rules DESTINATION lib/udev/rules.d)
+    set(CPACK_GENERATOR TGZ DEB)
+    set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+    set(CPACK_DEBIAN_PACKAGE_SECTION hamradio)
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+    set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/fantuz/lbe-142x")
 endif()
+include(CPack)
 
 message(STATUS "CMAKE_SYSTEM_NAME:        ${CMAKE_SYSTEM_NAME}")
 message(STATUS "CMAKE_SYSTEM_PROCESSOR:   ${CMAKE_SYSTEM_PROCESSOR}")
