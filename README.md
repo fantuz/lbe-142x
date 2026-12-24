@@ -1,232 +1,278 @@
 # LBE-142x GPS Locked Clock Source Configuration Tool
 
-Cross-platform configuration tool for Leo Bodnar GPS-disciplined clock source devices:
+Command line tool for Leo Bodnar GPS-disciplined clocks, on Windows and GNU/Linux.
+It sets frequencies and outputs, checks the lock, and shows live GPS data.
 
-| Model      | PID      | Outputs | Notes                                  |
-|------------|----------|---------|----------------------------------------|
-| LBE-1420   | 0x2443   | 1       | up to 1600 MHz                         |
-| LBE-1421   | 0x2444   | 2       | up to 1400 MHz, dual-output, NMEA over CDC |
-| LBE-1423   | 0x226f   | 2       | same protocol as 1421                  |
-| LBE-Mini   | 0x2211   | 1       | up to 810 MHz, UBX stream over HID     |
+| Model    | USB ID      | Outputs | Range of this tool | GPS data for `--monitor` |
+|----------|-------------|---------|--------------------|--------------------------|
+| LBE-1420 | `1dd2:2443` | 1       | 1 Hz to 1600 MHz   | NMEA, USB serial port    |
+| LBE-1421 | `1dd2:2444` | 2       | 1 Hz to 1400 MHz   | NMEA, USB serial port    |
+| LBE-1423 | `1dd2:226f` | 2       | 1 Hz to 1400 MHz   | NMEA, USB serial port    |
+| LBE-Mini | `1dd2:2211` | 1       | 450 Hz to 810 MHz  | UBX, HID                 |
 
-Configures device settings, sets frequencies, and provides a live GPS monitor.
-Runs on Windows (MSVC / MinGW64) and GNU/Linux (tested on Windows 11 x64 and Ubuntu 24.04 LTS x64).
+The [data sheet of the LBE-1420](https://leobodnar.com/files/datasheets/LBE-1420-Datasheet-v1.1.pdf)
+specifies it up to 1400 MHz. The older dual-output clock LBE-1418 (`1dd2:2210`) is
+not supported, use [lbgpsdo](https://github.com/fantuz/lbgpsdo) for it.
 
-## Features
+This is a fork of [bvernoux/lbe-142x](https://github.com/bvernoux/lbe-142x), where
+the tool and its protocol support come from. Version 1.3 adds the changes listed in
+the [release notes](docs/releases/v1.3.0.md).
 
-### Common (all models)
-- Cross-platform (Windows and GNU/Linux)
-- Set output frequency with Hz precision (persisted to flash)
-- Enable/disable outputs, low/normal power level
-- Blink output LED for device identification
-- `--status` dumps device state (PLL lock, GPS lock, antenna, frequencies, ...)
-- `--monitor` live GPS display (UTC, lat/lon, altitude, per-SV CNR bars)
+> **Test status:** version 1.2 was tested on real devices by its authors. The changes
+> in 1.3 have been tested against [simulated clocks](#tests) only. Every setting is
+> read back after it was sent, so a clock that behaves differently is noticed.
+> [docs/protocol.md](docs/protocol.md#not-confirmed) lists what is not confirmed.
 
-### LBE-1421 / LBE-1423 specific
-- Dual output with independent frequency / power / temporary-frequency control
-- 1PPS on OUT1 enable/disable
-- PLL / FLL mode toggle
-- `--monitor` parses NMEA from the USB CDC port (`/dev/ttyACM*` or `COMxx`); auto-discovers the port
-- Live 1PPS chronometer: sub-second UTC interpolated from DCD edges, rolling jitter stats
-
-### LBE-Mini specific
-- `--drive <8|16|24|32>` — set OUT1 Si5328 drive strength in mA (four-level)
-- `--monitor` parses UBX NAV-PVT / NAV-SAT / NAV-CLOCK from the HID interrupt-IN endpoint
-- `--gps-info` — UBX-MON-VER (u-blox SW/HW version + protocol extensions)
-
-## Prerequisites
-
-### Windows
-- Microsoft Visual Studio 2022 **or** MinGW64 (via MSYS2)
-- CMake (>= 3.18)
-- **libusb**: auto-downloaded at configure time on MSVC (from the official release .7z); picked up from the MinGW64 toolchain (`pacman -S mingw-w64-x86_64-libusb`) on MinGW.
-
-### GNU/Linux
-- GCC or Clang
-- CMake (>= 3.15)
-- libudev:
-   ```
-   sudo apt install libudev-dev
-   ```
-
-## Building the Project
+## Quick start
 
 ```
-git clone https://github.com/bvernoux/lbe-142x.git
-cd lbe-142x
+$ lbe-142x --list
+LBE-1421  serial G12345       firmware 1.09   /dev/hidraw0
+
+$ lbe-142x --f1 10M --out1 1
+Connected to LBE-1421  serial G12345       firmware 1.09   /dev/hidraw0
+  Setting OUT1 frequency and saving to flash: 10000000 Hz - confirmed
+  Set OUT1 to enabled - confirmed
+
+$ lbe-142x --check && echo "locked"
 ```
 
-### Windows (Visual Studio 2022)
-```
-cmake -B build-msvc -G "Visual Studio 17 2022" -A x64
-cmake --build build-msvc --config Release
-```
-The MSVC build links against the **static CRT** (`/MT`) by default, so the produced `.exe` has no `VCRUNTIME140.dll` / `ucrtbase.dll` dependency.
-Pass `-DLBE_MSVC_STATIC_CRT=OFF` to link the dynamic CRT instead.
+If a clock is not found or cannot be opened, run `lbe-142x --doctor`.
 
-### Windows (MinGW64, MSYS2)
+## Installation
+
+**Debian, Ubuntu, Raspberry Pi OS (64 bit):** install the `.deb` package. It includes
+the udev rule for access without root. Replug the clock afterwards.
+
 ```
-cmake -B build-mingw64 -G "Ninja"
-cmake --build build-mingw64
+sudo apt install ./lbe-142x_1.3.0_amd64.deb
 ```
 
-### GNU/Linux
-```
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
+**Other GNU/Linux:** unpack the `.tar.gz` or [build from source](#building), then
+install the [udev rule](#gnulinux-permissions).
 
-All three toolchains treat warnings as errors (`/W4 /WX` on MSVC, `-Wall -Wextra -Werror` elsewhere).
+**Windows:** unpack the `.zip` and keep `libusb-1.0.dll` next to `lbe-142x.exe`.
+
+Packages are attached to the [releases](https://github.com/fantuz/lbe-142x/releases)
+and, for every change, to the runs under
+[Actions](https://github.com/fantuz/lbe-142x/actions).
 
 ## Usage
 
-`lbe-142x --help` prints a help screen tailored to the connected device.
-Run with no device attached (or with `--help --pid 0xDEAD`) to see the generic help covering every supported model:
+`lbe-142x --help` lists the options. With one clock attached it shows only those the
+model supports.
+
+### Settings
+
+| Option                  | Setting                                       | Models         |
+|-------------------------|-----------------------------------------------|----------------|
+| `--f1 <freq>`           | OUT1 frequency, saved to flash                | all            |
+| `--f1t <freq>`          | OUT1 frequency until power-off                | not Mini       |
+| `--f2`, `--f2t <freq>`  | the same for OUT2                             | 1421, 1423     |
+| `--out <0\|1>`          | all outputs off or on                         | all            |
+| `--out1`, `--out2 <0\|1>` | one output off or on                        | 1421, 1423     |
+| `--pwr1 <0\|1>`         | OUT1 power: normal (0) or low (1)             | all            |
+| `--pwr2 <0\|1>`         | OUT2 power                                    | 1421, 1423     |
+| `--drive <8\|16\|24\|32>` | OUT1 drive strength in mA                   | Mini           |
+| `--pps <0\|1>`          | 1PPS on OUT1                                  | 1421, 1423     |
+| `--pll <0\|1>`          | PLL (0) or FLL (1) mode                       | not Mini       |
+
+On the Mini, `--pwr1` selects the lowest (8 mA) or highest (32 mA) drive strength.
+
+Frequencies are whole Hz and can be written as `10000000`, `10M`, `10.5MHz` or
+`10e6`. The Mini cannot generate every frequency above 10 MHz exactly; the tool then
+names the nearest one it can.
+
+How a change is made:
+
+1. All options are checked against the model first. If one is wrong, nothing is sent.
+2. Outputs that go off are switched first, outputs that go on last.
+3. The settings are read back and compared. The LBE-1420 does not report whether its
+   output is on, which the tool then says.
+
+`--dry-run` stops after step 1. `--no-verify` skips step 3.
+
+### Backup, restore and presets
 
 ```
-lbe-142x v1.2 20 Apr 2026 Leo Bodnar LBE-142x / LBE-Mini GPS clock source config
-Usage: lbe-142x [OPTIONS]
-Options:
-  --help                 Show this help
-  --pid <0xNNNN>         Select a specific LBE device when more than one is attached
-                         (0x2443=1420, 0x2444=1421, 0x226f=1423, 0x2211=Mini)
-  --f1 <Hz>              Set OUT1 frequency, save to flash (1420 <=1600000000, 1421 <=1400000000, Mini <=810000000)
-  --f1t <Hz>             Set OUT1 temporary frequency (not supported on Mini)
-  --f2 <Hz>              Set OUT2 frequency, save to flash (LBE-1421/1423 only)
-  --f2t <Hz>             Set OUT2 temporary frequency (LBE-1421/1423 only)
-  --out <0|1>            Enable or disable outputs
-  --pll <0|1>            Set PLL(0) or FLL(1) mode (not supported on Mini)
-  --pps <0|1>            Enable or disable 1PPS on OUT1 (LBE-1421/1423 only)
-  --pwr1 <0|1>           Set OUT1 power level: normal(0) or low(1)
-  --pwr2 <0|1>           Set OUT2 power level: normal(0) or low(1) (LBE-1421/1423 only)
-  --drive <8|16|24|32>   Set OUT1 drive strength in mA (Mini only)
-  --blink                Blink output LED(s) for 3 seconds
-  --status               Display current device status
-  --monitor              Live GPS display (UTC, lat/lon, altitude, CNR bars) (Mini: UBX; 1421/1423: NMEA via CDC)
-  --port <name>          CDC port for --monitor (e.g. COM12 or /dev/ttyACM0) (LBE-1421/1423)
-  --gps-info             Print u-blox GPS module SW/HW version (UBX-MON-VER) (Mini only)
+lbe-142x --backup before.conf --f1 27M     # saves the old settings, then changes them
+lbe-142x --restore before.conf
 ```
 
-### Examples
+The file has one setting per line, named like the options:
 
-Set OUT1 frequency to 10 MHz and save to flash:
 ```
-./lbe-142x --f1 10000000
-```
-
-Set a temporary (non-persisted) frequency on OUT2 (LBE-1421 only):
-```
-./lbe-142x --f2t 10500000
-```
-
-Switch to FLL mode and enable 1PPS on OUT1 (LBE-1421 only):
-```
-./lbe-142x --pll 1 --pps 1
+model = LBE-1421
+serial = G12345
+firmware = 1.09
+f1 = 10000000
+out1 = 1
+pwr1 = 0
 ```
 
-Set LBE-Mini drive strength to 24 mA:
-```
-./lbe-142x --pid 0x2211 --drive 24
-```
+A preset is the same file with only the lines you want; leave out `model` and
+`serial` to use it on any clock. A backup is refused on another model, and on another
+clock unless you add `--force`.
 
-Live GPS chronometer on LBE-1421 (auto-discovers COM / `/dev/ttyACM*`; `--port` overrides):
-```
-./lbe-142x --pid 0x2444 --monitor
-./lbe-142x --pid 0x2444 --port COM12 --monitor
-```
+- `--restore` saves the frequencies to flash. A temporary frequency that was active
+  during the backup becomes the saved one.
+- The LBE-1420 does not report its output state, so its backup does not contain it.
+- For the Mini the frequency is saved, not the dividers of the clock chip.
 
-Live UBX monitor on LBE-Mini:
-```
-./lbe-142x --pid 0x2211 --monitor
-./lbe-142x --pid 0x2211 --gps-info
-```
+### Several clocks
 
-Select a specific device when both a Mini and a 1421 are attached:
-```
-./lbe-142x --pid 0x2444 --status
-./lbe-142x --pid 0x2211 --status
-```
+Choose one with `--serial`, or `--device` with the path from `--list` for clocks
+without a serial number. `--pid 0x2211` selects by model. If more than one clock
+matches, the tool lists them and does nothing.
 
-## Status Display
+### Status and monitoring
 
-The `--status` command prints per-model fields.
-LBE-1421 / 1423 example:
+`--status` shows the state and the settings:
+
 ```
-Device Status (0x7F):
+Device Status (0x67):
   GPS Lock: Yes
   PLL Lock: Yes
   Antenna: OK
   Output(s) Enabled: Yes
   OUT1 Frequency: 10000000 Hz
   OUT1 Power Level: Normal
-  OUT2 Frequency: 10000000 Hz
+  OUT2 Frequency: 25000000 Hz
   OUT2 Power Level: Normal
-  1PPS on OUT1: Enabled
+  1PPS on OUT1: Disabled
   Mode: PLL
 ```
-LBE-Mini example (no antenna / OUT2 / PLL-mode lines; `--drive` and signal-loss shown instead):
-```
-Device Status (0x23):
-  GPS Lock: Yes
-  PLL Lock: Yes
-  Output(s) Enabled: Yes
-  OUT1 Frequency: 10000000 Hz
-  OUT1 Drive Strength: 24mA
-  Signal loss count: 0
-```
 
-## Live GPS Monitor
+The Mini shows its drive strength and signal loss count instead of the power level,
+and no antenna state or mode. Reading its lock takes up to 3 seconds.
 
-`--monitor` renders a TUI with real-time UTC, position, altitude, fix quality, and a CNR bar chart per satellite.
-The display is redrawn continuously; press Ctrl-C to exit.
+- `--check` does the same and exits with 3 unless both GPS and PLL are locked.
+- `--watch 60` prints one line every 60 seconds. It reports a clock that was unplugged
+  and continues when it is back.
+- `--doctor` checks access, settings, antenna and lock of every clock, without
+  changing anything. It exits with 1 if a check failed.
 
-**LBE-1421 / 1423 chronometer mode:** sub-second UTC is interpolated from the 1PPS signal (carried on the CDC DCD line).
-The trailing status line reports the rolling PPS jitter over the last 30 edges:
-```
-UTC:  2026-04-20 13:55:08.094
-Lat:      +xx.xxxxxxx deg
-Lon:      +xx.xxxxxxx deg
-Alt:    +xxx.xxx m (MSL)
-Fix:  3D        Sats used: 9
-...
-PPS:    edges=10  avg=998 ms  min=938  max=1062  (last 9)  NMEA->edge=0 ms
-Stream: lines=120 bad_ck=1  port=COM12
-```
-Measurement precision is bounded by the OS millisecond clock resolution (`GetTickCount` ~15 ms on Windows, `CLOCK_MONOTONIC` ~1 ms on Linux) and the ~20 ms polling cadence.
-For metrology-grade PPS timing, an external capture method is required.
+`--monitor` shows live GPS data: UTC, position, altitude, fix, and a signal bar for
+each satellite. Press Ctrl-C to exit. On the LBE-1421 and 1423 it adds the
+sub-second time and the interval statistics of the 1PPS signal, which arrives on the
+DCD line of the serial port. Their precision is limited by the system clock
+(1 ms on GNU/Linux, about 15 ms on Windows) and the 20 ms polling interval, so they
+are no substitute for a real timing measurement.
 
-## Troubleshooting
+- `--count <n>` stops `--watch` or `--monitor` after n updates.
+- `--no-position` leaves out the position, for screenshots and logs.
+- `--port` names the serial port if it is not found (`COM12`, `/dev/ttyACM0`).
+- `--gps-info` prints the version of the u-blox receiver (Mini only).
 
-### GNU/Linux
-If you encounter permission issues accessing the device, add a udev rule granting your user access to LBE hidraw nodes:
+### Scripts
+
+`--json` prints one JSON object per line. Values the clock does not report are `null`.
 
 ```
-# /etc/udev/rules.d/99-lbe.rules
-SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1dd2", MODE="0660", GROUP="plugdev"
+$ lbe-142x --status --json | jq .status
+{
+  "locked": true,
+  "gps_lock": true,
+  "pll_lock": true,
+  "antenna_ok": true,
+  "mode": "PLL",
+  "raw": 103
+}
 ```
-Add your user to `plugdev` and reload:
-```
-sudo usermod -aG plugdev $(whoami)
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-(Log out and back in for group membership to take effect.)
 
-**LBE-1421 / 1423 `--monitor` also needs read access to the CDC port** (`/dev/ttyACM*`).
-Add yourself to `dialout`:
+Errors look like `{"ok": false, "error": {"code": "not_found", "message": "..."}}`.
+
+| Exit code | Meaning                                                             |
+|-----------|---------------------------------------------------------------------|
+| 0         | ok                                                                  |
+| 1         | no clock, no access, USB or file error, `--doctor` found a problem  |
+| 2         | invalid option or value, not supported by the model, several clocks |
+| 3         | `--check`: not locked                                               |
+| 4         | the clock reports other settings than those that were sent          |
+
+With exit code 1 after a change, some settings may have been sent. The output lists
+them; check with `--status`.
+
+[python/read_nmea.py](python/read_nmea.py) is a small example that reads the serial
+port directly.
+
+## GNU/Linux permissions
+
+The `.deb` package does this for you. Otherwise:
+
 ```
-sudo usermod -aG dialout $(whoami)
+sudo cp contrib/70-lbe-142x.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
 ```
+
+Then replug the clock. The rule gives access to the user logged in at the computer.
+For remote logins, join the groups and log in again:
+
+```
+sudo usermod -aG plugdev,dialout $(whoami)
+```
+
+`plugdev` is for the settings, `dialout` for the serial port that `--monitor` uses.
+
+## Building
+
+You need CMake 3.15 or later and a C compiler. Python 3 is used for the tests.
+
+**GNU/Linux** (GCC or Clang, no further libraries):
+
+```
+git clone https://github.com/fantuz/lbe-142x.git
+cd lbe-142x
+cmake -B build
+cmake --build build
+sudo cmake --install build
+```
+
+**Windows, Visual Studio** (CMake 3.18 or later). libusb is downloaded and its checksum
+verified. The program needs no Visual C++ runtime; `-DLBE_MSVC_STATIC_CRT=OFF` links
+the DLL runtime instead.
+
+```
+cmake -B build -A x64
+cmake --build build --config Release
+```
+
+**Windows, MinGW64** (MSYS2, with `mingw-w64-x86_64-libusb`):
+
+```
+cmake -B build -G Ninja
+cmake --build build
+```
+
+Warnings are errors in all builds. `cpack` in the build directory makes the packages.
+macOS is not supported.
+
+### Tests
+
+```
+ctest --test-dir build -j8 --output-on-failure      # add -C Release for Visual Studio
+```
+
+They need no clock. The complete command line runs against simulated clocks, which
+follow [docs/protocol.md](docs/protocol.md) and can also ignore commands or fail. This
+finds mistakes in the tool, but not in our knowledge of the protocol, and it does not
+cover the USB drivers.
 
 ## Contributing
 
-Contributions to this project are welcome.
-Please fork the repository and submit a pull request with your changes.
+Reports from real devices are the most useful contribution right now, see the
+[open issues](https://github.com/fantuz/lbe-142x/issues). `lbe-142x --doctor` shows
+what to include; leave out the serial number if you prefer.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT License, see [LICENSE](LICENSE). The Windows download contains libusb, see
+[THIRD-PARTY.md](THIRD-PARTY.md).
 
 ## Acknowledgments
 
-- Leo Bodnar Electronics for the LBE-142x devices and documentation / protocol
+- Benjamin Vernoux for [lbe-142x](https://github.com/bvernoux/lbe-142x), and its contributors
+- Leo Bodnar Electronics for the devices and documentation / protocol
 - Simon Unsworth (https://github.com/simontheu/lbe-1420) for the initial implementation reference
+- Mario Haustein for [lbgpsdo](https://github.com/hamarituc/lbgpsdo). The output bits of the
+  LBE-1421 and the limits of the clock chip were documented there; no code was copied
