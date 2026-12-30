@@ -3,13 +3,19 @@
  * Copyright (c) 2026 lbe-142x contributors
  */
 #include "lbe_common.h"
+#include "gnss_view.h"
+#include "lbe_error.h"
 #include "lbe_json.h"
+#include "lbe_platform.h"
+#include "lbe_serial.h"
 #include "lbe_settings.h"
+#include "lbe_windows.h"
 #include "nmea.h"
 #include "si5328.h"
 #ifdef __linux__
 #include "lbe_linux.h"
 #include <stdlib.h>
+#include <unistd.h>
 #endif
 
 #include <stdio.h>
@@ -214,6 +220,28 @@ static void test_json(void) {
 	                  "\"a\": [-1, {}, null], \"lat\": -0.5000001, \"t\": true}\n") == 0);
 }
 
+/* What Windows calls a clock, its serial port, and other devices. */
+static void test_windows_ids(void) {
+	static const struct { const char *id, *serial; enum lbe_port_match want; } cases[] = {
+		{ "USB\\VID_1DD2&PID_2444\\G111", "G111", LBE_PORT_SURE },
+		{ "usb\\vid_1dd2&pid_2444\\g111", "G111", LBE_PORT_SURE },
+		{ "USB\\VID_1DD2&PID_2444\\G112", "G111", LBE_PORT_OTHER },
+		{ "USB\\VID_1DD2&PID_2444\\G1112", "G111", LBE_PORT_OTHER },
+		{ "USB\\VID_1DD2&PID_2444\\G111", "", LBE_PORT_LIKELY },
+		/* An interface, and a clock without a serial number of its own. */
+		{ "USB\\VID_1DD2&PID_2444&MI_01\\7&1A2B3C&0&0001", "G111", LBE_PORT_LIKELY },
+		{ "USB\\VID_1DD2&PID_2444\\5&2F8E1&0&3", "G111", LBE_PORT_LIKELY },
+		{ "USB\\VID_1DD2&PID_2211\\G111", "G111", LBE_PORT_OTHER },
+		{ "USB\\VID_0403&PID_6001\\G111", "G111", LBE_PORT_OTHER },
+		{ "FTDIBUS\\VID_0403+PID_6001+A1\\0000", "A1", LBE_PORT_OTHER },
+		{ "ACPI\\PNP0501\\1", "G111", LBE_PORT_OTHER },
+		{ "", "G111", LBE_PORT_OTHER },
+	};
+	for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+		CHECK(lbe_windows_match_id(cases[i].id, VID_LBE, PID_LBE_1421,
+		                           cases[i].serial) == cases[i].want);
+}
+
 #ifdef __linux__
 /* A copy of what sysfs shows for two clocks and a mouse. */
 static void test_linux_scan(void) {
@@ -256,7 +284,53 @@ static void test_linux_scan(void) {
 }
 #endif
 
+#ifdef __linux__
+static int json_has(const struct gnss_pps *pps, const char *want) {
+	static const struct gnss_pvt pvt;
+	static const struct gnss_svinfo sv;
+	char buf[512] = "";
+	FILE *f = tmpfile();
+	if (!f) return 0;
+	fflush(stdout);
+	int keep = dup(1);
+	dup2(fileno(f), 1);
+	gnss_json(&pvt, &sv, pps, 0);
+	fflush(stdout);
+	dup2(keep, 1);
+	close(keep);
+	rewind(f);
+	if (!fgets(buf, sizeof buf, f)) buf[0] = '\0';
+	fclose(f);
+	return strstr(buf, want) != NULL;
+}
+
+static void test_pps_json(void) {
+	struct gnss_pps none = {0};
+	struct gnss_pps some = { 12, 11, 1000, 998, 1003, 640 };
+	CHECK(json_has(NULL, "\"pps\": null, "));
+	CHECK(json_has(&none, "\"pps\": {\"edges\": 0, \"intervals\": 0, "
+	                      "\"interval_avg_ms\": null, "));
+	CHECK(json_has(&some, "\"pps\": {\"edges\": 12, \"intervals\": 11, "
+	                      "\"interval_avg_ms\": 1000, \"interval_min_ms\": 998, "
+	                      "\"interval_max_ms\": 1003, \"nmea_to_edge_ms\": 640}, "));
+}
+#endif
+
+/* On any system: a clock that is not there has no port, and that is said at once. */
+static void test_no_port(void) {
+	struct lbe_usb_info info = { .pid = PID_LBE_1421, .serial = "not there" };
+	char out[64] = "";
+	uint32_t start = lbe_millis();
+	CHECK(lbe_serial_find(&info, out, sizeof out) == LBE_E_NOT_FOUND);
+	CHECK(out[0] == '\0' && lbe_millis() - start < 1000);
+}
+
 int main(void) {
+	test_windows_ids();
+	test_no_port();
+#ifdef __linux__
+	test_pps_json();
+#endif
 	test_parse_frequency();
 	test_si5328();
 	test_nmea();

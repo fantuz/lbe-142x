@@ -8,10 +8,19 @@
 #include "lbe_error.h"
 #include "lbe_platform.h"
 
+#include "lbe_common.h"
+#include "lbe_windows.h"
+
 #include <windows.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* GUID_DEVCLASS_PORTS: serial and printer ports. */
+static const GUID CLASS_PORTS =
+	{ 0x4d36e978, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 
 struct lbe_serial {
 	HANDLE h;
@@ -126,45 +135,55 @@ int lbe_serial_readline(struct lbe_serial *s, char *buf, size_t n,
 	}
 }
 
+/* The port of this device, or none: no other port is opened. A COM port is one
+ * interface of the USB device, whose ID with the serial number is the parent's. */
 int lbe_serial_find(const struct lbe_usb_info *info, char *out, size_t n) {
-	(void)info;
-	/* QueryDosDevice lists all defined NT device names; COM ports look
-	 * like "COM12". Walk them; try each, sniff for "$G" within 1 s. */
 	char dbg_buf[2];
 	int debug = lbe_getenv("LBE_NMEA_DEBUG", dbg_buf, sizeof dbg_buf);
-	char names[32768];
-	DWORD len = QueryDosDeviceA(NULL, names, sizeof names);
-	if (len == 0 && debug) fprintf(stderr, "QueryDosDevice: %lu\n", GetLastError());
-	for (DWORD off = 0; off < len; ) {
-		const char *name = names + off;
-		size_t sl = strlen(name);
-		if (sl == 0) break;
-		off += (DWORD)(sl + 1);
-		if (strncmp(name, "COM", 3) != 0) continue;
-		if (debug) fprintf(stderr, "trying %s\n", name);
+	char likely[32] = "";
+	int  likely_n = 0, sure = 0;
 
-		int err = 0;
-		struct lbe_serial *s = lbe_serial_open(name, &err);
-		if (!s) { if (debug) fprintf(stderr, "  open failed\n"); continue; }
-		DWORD t0 = GetTickCount();
-		int found = 0;
-		while (GetTickCount() - t0 < 1500) {
-			char line[256];
-			int r = lbe_serial_readline(s, line, sizeof line, 200);
-			if (debug && r > 0) fprintf(stderr, "  rx: %s\n", line);
-			if (r > 2 && line[0] == '$' && line[1] == 'G') {
-				found = 1;
-				break;
-			}
-		}
-		lbe_serial_close(s);
-		if (found) {
-			_snprintf_s(out, n, _TRUNCATE, "%s", name);
-			return LBE_OK;
-		}
+	HDEVINFO set = SetupDiGetClassDevsA(&CLASS_PORTS, NULL, NULL, DIGCF_PRESENT);
+	if (set == INVALID_HANDLE_VALUE)
+		return lbe_fail(LBE_E_IO, "cannot list the serial ports: system error %lu",
+		                GetLastError());
+	SP_DEVINFO_DATA dev;
+	dev.cbSize = sizeof dev;
+	for (DWORD i = 0; !sure && SetupDiEnumDeviceInfo(set, i, &dev); i++) {
+		char id[MAX_DEVICE_ID_LEN] = "", name[32] = "";
+		DEVINST parent;
+		int match = LBE_PORT_OTHER;
+		if (CM_Get_Device_IDA(dev.DevInst, id, sizeof id, 0) == CR_SUCCESS)
+			match = lbe_windows_match_id(id, VID_LBE, info->pid, info->serial);
+		if (match != LBE_PORT_SURE &&
+		    CM_Get_Parent(&parent, dev.DevInst, 0) == CR_SUCCESS &&
+		    CM_Get_Device_IDA(parent, id, sizeof id, 0) == CR_SUCCESS)
+			match = lbe_windows_match_id(id, VID_LBE, info->pid, info->serial);
+		if (debug) fprintf(stderr, "port %lu: %s (%d)\n", i, id, match);
+		if (match == LBE_PORT_OTHER) continue;
+
+		HKEY key = SetupDiOpenDevRegKey(set, &dev, DICS_FLAG_GLOBAL, 0,
+		                                DIREG_DEV, KEY_READ);
+		if (key == INVALID_HANDLE_VALUE) continue;
+		DWORD len = sizeof name - 1, type = 0;
+		LONG rc = RegQueryValueExA(key, "PortName", NULL, &type, (BYTE *)name, &len);
+		RegCloseKey(key);
+		if (rc != ERROR_SUCCESS || type != REG_SZ || strncmp(name, "COM", 3) != 0)
+			continue;
+		_snprintf_s(likely, sizeof likely, _TRUNCATE, "%s", name);
+		likely_n++;
+		sure = match == LBE_PORT_SURE;
 	}
-	return lbe_fail(LBE_E_NOT_FOUND, "no serial port with GPS data found. If "
-	                "you know it, use --port COM12");
+	SetupDiDestroyDeviceInfoList(set);
+	if (sure || likely_n == 1) {
+		_snprintf_s(out, n, _TRUNCATE, "%s", likely);
+		return LBE_OK;
+	}
+	return lbe_fail(LBE_E_NOT_FOUND, likely_n
+	                ? "several clocks have a serial port, and Windows gives no serial "
+	                  "number for them. Name it with --port COM12"
+	                : "the device has no serial port with GPS data. If you know it, "
+	                  "use --port COM12");
 }
 
 #endif

@@ -570,6 +570,7 @@ class Monitor(CliTest):
                     self.assertEqual((m["fix"], m["satellites_used"], m["latitude"]), ("3D", 7, 47.205))
                     self.assertEqual(m["satellites"], [{"system": "GPS", "id": 5, "cno_dbhz": 42,
                                                         "elevation": 45, "azimuth": 120, "used": True}])
+                    self.assertIsNone(m["pps"])  # a pseudo terminal has no DCD line
                     self.assertIn("GPS Monitor", self.run_cli("--monitor", "--port", port, "--count", "1"))
                 finally:
                     stop.set()

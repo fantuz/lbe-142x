@@ -157,11 +157,13 @@ each satellite. Press Ctrl-C to exit. On the LBE-1421 and 1423 it adds the
 sub-second time and the interval statistics of the 1PPS signal, which arrives on the
 DCD line of the serial port. Their precision is limited by the system clock
 (1 ms on GNU/Linux, about 15 ms on Windows) and the 20 ms polling interval, so they
-are no substitute for a real timing measurement.
+are no substitute for a real timing measurement. With `--json` they are in `pps`, which
+is `null` if the port has no DCD line, as on the Mini.
 
 - `--count <n>` stops `--watch` or `--monitor` after n updates.
 - `--no-position` leaves out the position, for screenshots and logs.
-- `--port` names the serial port if it is not found (`COM12`, `/dev/ttyACM0`).
+- `--port` names the serial port if it is not found (`COM12`, `/dev/ttyACM0`). The tool
+  looks for the port with the USB ID and serial number of the clock, and opens no other.
 - `--gps-info` prints the version of the u-blox receiver (Mini only).
 
 ### Scripts
