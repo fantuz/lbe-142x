@@ -47,8 +47,17 @@ void gnss_draw(const char *title,
                const struct gnss_svinfo *sv,
                int frac_ms, int hide_position);
 
-/* The same data as one line of JSON on stdout. */
+/* 1PPS edges on the DCD line of the serial port. */
+struct gnss_pps {
+	uint32_t edges;
+	uint32_t samples;             /* intervals that avg, min and max are of */
+	uint32_t avg_ms, min_ms, max_ms;
+	uint32_t nmea_to_edge_ms;
+};
+
+/* The same data as one line of JSON on stdout. `pps` is NULL when the clock
+ * gives no 1PPS on a serial port. */
 void gnss_json(const struct gnss_pvt *pvt, const struct gnss_svinfo *sv,
-               int hide_position);
+               const struct gnss_pps *pps, int hide_position);
 
 #endif

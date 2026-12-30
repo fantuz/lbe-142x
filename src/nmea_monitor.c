@@ -44,12 +44,10 @@ static void pps_on_edge(struct pps_tracker *p, uint32_t now) {
 	p->edges++;
 }
 
-static void pps_stats(const struct pps_tracker *p,
-                      uint32_t *avg, uint32_t *min, uint32_t *max,
-                      uint32_t *samples) {
+static struct gnss_pps pps_stats(const struct pps_tracker *p) {
+	struct gnss_pps out = { .edges = p->edges, .nmea_to_edge_ms = p->nmea_to_edge_ms };
 	uint32_t n = p->hist_n < PPS_HISTORY ? p->hist_n : PPS_HISTORY;
-	*samples = n;
-	if (n == 0) { *avg = *min = *max = 0; return; }
+	if (n == 0) return out;
 	uint32_t mn = UINT32_MAX, mx = 0, sum = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t v = p->hist[i];
@@ -57,9 +55,11 @@ static void pps_stats(const struct pps_tracker *p,
 		if (v > mx) mx = v;
 		sum += v;
 	}
-	*avg = sum / n;
-	*min = mn;
-	*max = mx;
+	out.samples = n;
+	out.avg_ms = sum / n;
+	out.min_ms = mn;
+	out.max_ms = mx;
+	return out;
 }
 
 static void draw_screen(const char *title, const char *port,
@@ -77,16 +77,16 @@ static void draw_screen(const char *title, const char *port,
 	if (pps->edges == 0) {
 		printf("\nPPS:    waiting for DCD edge...\033[K\n");
 	} else {
-		uint32_t avg, mn, mx, n;
-		pps_stats(pps, &avg, &mn, &mx, &n);
-		if (n == 0) {
+		struct gnss_pps p = pps_stats(pps);
+		if (p.samples == 0) {
 			printf("\nPPS:    edges=%" PRIu32 "  waiting for interval samples..."
 			       "\033[K\n", pps->edges);
 		} else {
 			printf("\nPPS:    edges=%" PRIu32 "  avg=%" PRIu32 " ms  "
 			       "min=%" PRIu32 "  max=%" PRIu32 "  (last %" PRIu32
 			       ")  NMEA->edge=%" PRIu32 " ms\033[K\n",
-			       pps->edges, avg, mn, mx, n, pps->nmea_to_edge_ms);
+			       p.edges, p.avg_ms, p.min_ms, p.max_ms, p.samples,
+			       p.nmea_to_edge_ms);
 		}
 	}
 	printf("Stream: lines=%d bad_ck=%d  port=%s\033[K\n\033[J",
@@ -157,7 +157,12 @@ int nmea_monitor(struct lbe_transport *t, const struct lbe_usb_info *info,
 				/* Receivers start every epoch with RMC: the update
 				 * before it is complete. */
 				if (strlen(line) > 6 && strncmp(line + 3, "RMC", 3) == 0 && pending) {
-					if (opts->json) gnss_json(&pvt, &sv, opts->hide_position);
+					if (opts->json) {
+						struct gnss_pps p = pps_stats(&pps);
+						/* A port without the DCD line has no 1PPS to tell of. */
+						gnss_json(&pvt, &sv, pps.dcd_prev < 0 ? NULL : &p,
+						          opts->hide_position);
+					}
 					pending = 0;
 					updates++;
 				}

@@ -46,6 +46,7 @@ set(CORE_SOURCES
     src/lbe_platform.c
     src/lbe_report.c
     src/lbe_settings.c
+    src/lbe_windows.c
     src/model_1420.c
     src/model_1421.c
     src/model_mini.c
@@ -199,6 +200,9 @@ endfunction()
 
 add_library(lbe_core STATIC ${CORE_SOURCES})
 lbe_target_options(lbe_core)
+if(WIN32)
+    target_link_libraries(lbe_core PUBLIC setupapi cfgmgr32)
+endif()
 
 add_executable(${PROJECT_NAME} src/main.c ${TRANSPORT_SOURCE})
 lbe_target_options(${PROJECT_NAME})

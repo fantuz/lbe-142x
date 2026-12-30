@@ -26,8 +26,8 @@ int lbe_serial_readline(struct lbe_serial *s, char *buf, size_t n,
                         int timeout_ms);
 
 /* Find the CDC port of the device `info` and write its path into `out`.
- * Linux looks it up in sysfs. Windows tries the COM ports in turn and takes
- * the first one that looks like an NMEA stream (`$G` seen within 1.5 s).
+ * Linux looks it up in sysfs, Windows in its list of devices: by USB ID and
+ * serial number. Ports of other devices are not opened.
  * Returns LBE_OK or LBE_E_NOT_FOUND. */
 int lbe_serial_find(const struct lbe_usb_info *info, char *out, size_t n);
 

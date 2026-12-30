@@ -92,8 +92,13 @@ void gnss_draw(const char *title,
 	}
 }
 
+static void json_ms(struct lbe_json *j, const char *key, int known, uint32_t v) {
+	if (known) json_int(j, key, v);
+	else       json_null(j, key);
+}
+
 void gnss_json(const struct gnss_pvt *pvt, const struct gnss_svinfo *sv,
-               int hide_position) {
+               const struct gnss_pps *pps, int hide_position) {
 	struct lbe_json j;
 	char utc[32] = "";
 	if (pvt->year)
@@ -115,6 +120,19 @@ void gnss_json(const struct gnss_pvt *pvt, const struct gnss_svinfo *sv,
 			json_null(&j, "longitude");
 			json_null(&j, "altitude_msl_m");
 		}
+	}
+	if (pps) {
+		int known = pps->samples > 0;
+		json_obj(&j, "pps");
+		json_int(&j, "edges", pps->edges);
+		json_int(&j, "intervals", pps->samples);
+		json_ms(&j, "interval_avg_ms", known, pps->avg_ms);
+		json_ms(&j, "interval_min_ms", known, pps->min_ms);
+		json_ms(&j, "interval_max_ms", known, pps->max_ms);
+		json_ms(&j, "nmea_to_edge_ms", pps->edges > 0, pps->nmea_to_edge_ms);
+		json_obj_end(&j);
+	} else {
+		json_null(&j, "pps");
 	}
 	json_arr(&j, "satellites");
 	for (uint8_t i = 0; sv->valid && i < sv->num_ch; i++) {

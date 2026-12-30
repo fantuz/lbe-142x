@@ -409,7 +409,7 @@ static int mini_monitor(struct lbe_transport *t, const struct lbe_usb_info *info
 		last_data = lbe_millis();
 		shown++;
 		if (opts->json) {
-			gnss_json(&pvt, &sv, opts->hide_position);
+			gnss_json(&pvt, &sv, NULL, opts->hide_position);
 			continue;
 		}
 		gnss_draw("LBE-Mini GPS Monitor", &pvt, &sv, -1, opts->hide_position);
